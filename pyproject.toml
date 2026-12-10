@@ -1,0 +1,56 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "runledger-core"
+version = "0.0.1"
+description = "Traceable Slurm job lifecycle management for scientific computing and AI agents"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "Run Ledger contributors" }]
+keywords = ["slurm", "hpc", "workflow", "provenance", "scientific-computing"]
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering",
+    "Topic :: System :: Distributed Computing",
+    "Operating System :: POSIX :: Linux",
+]
+
+# 核心零依赖：仅标准库
+#   tomllib (>=3.11) — 解析 spec.toml
+#   sqlite3          — 本地账本
+#   json             — 序列化 intent / 对账结果
+#   uuid             — attempt_id / attempt_token
+#   dataclasses      — models.py 数据模型
+#   subprocess       — 调用 sbatch/squeue/scontrol（stdin/NDJSON helper）
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=7.0", "pytest-cov>=4.0"]
+mcp = ["mcp>=1.0"]
+
+[project.scripts]
+runledger = "runledger.cli:main"
+runledger-helper = "runledger.helper:main"
+
+[tool.setuptools.packages.find]
+include = ["runledger*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-q --strict-markers"
+markers = [
+    "integration: tests that need a real Slurm cluster (skipped by default)",
+    "canary: tests that submit real jobs (require explicit --canary flag)",
+]
+filterwarnings = ["error::DeprecationWarning"]
+
+[tool.coverage.run]
+source = ["runledger"]

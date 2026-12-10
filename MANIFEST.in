@@ -1,0 +1,17 @@
+# 打包清单：确保 sdist 带上 README、LICENSE、示例与规划文档
+include README.md
+include LICENSE
+include pyproject.toml
+include setup.py
+include MANIFEST.in
+
+recursive-include runledger *.py
+recursive-include tests *.py
+recursive-include examples *.py *.toml
+
+# 规划文档不随 PyPI 发布，仅在源码分发中保留
+recursive-include docs *.md
+
+global-exclude __pycache__
+global-exclude *.py[cod]
+global-exclude .pytest_cache
