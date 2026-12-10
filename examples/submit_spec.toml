@@ -1,0 +1,26 @@
+# Run Ledger 提交规格示例（Phase 2 CLI `runledger submit spec.toml` 使用）
+
+[cluster]
+name = "429pro"
+ssh_host = "429pro"
+remote_workdir = "/nfs_hdd/2025/example/job123"
+
+[intent]
+command = "pw.x < pwscf.in > pwscf.out 2>&1"
+workdir = "/nfs_hdd/2025/example/job123"
+
+[intent.input_manifest]
+"pwscf.in" = "sha256:REPLACE_ME"
+
+[[intent.expected_artifacts]]
+name = "pwscf_out"
+path_pattern = "pwscf.out"
+description = "Quantum ESPRESSO 主输出"
+
+[resources]
+cpu = 4
+memory_gb = 16
+gpu_count = 0
+time_limit_min = 120
+partition = "partCPU"
+job_name = "demo-qe"
