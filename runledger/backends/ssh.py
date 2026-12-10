@@ -338,6 +338,8 @@ class SSHBackend:
                 input=text,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=effective_timeout,
             )
         except subprocess.TimeoutExpired:
@@ -581,6 +583,51 @@ class SSHBackend:
             logger.error("scancel 失败（job_id=%s）：%s", job_id, exc)
             return False
         return bool(response.get("cancelled", True))
+
+    # -- watch-mode support ------------------------------------------------
+
+    def squeue_by_job_id(self, job_id: str) -> dict:
+        """
+        Return raw squeue response for a specific job_id.
+
+        Used by the watcher loop.  Returns the raw helper response dict so
+        the watcher can inspect ``jobs`` without converting to JobRecord.
+
+        Raises:
+            SSHBackendError: 查询失败。
+        """
+        return self._call_helper(
+            {"action": "squeue_job", "job_id": str(job_id).strip()}
+        )
+
+    def sacct_query(self, job_id: str) -> dict:
+        """
+        Query sacct for a completed or historical job.
+
+        Returns a dict with ``found`` (bool), ``state`` (str), and timing
+        fields.  When sacct is not installed on the cluster,
+        ``found=False`` is returned with no error.
+
+        Raises:
+            SSHBackendError: 网络/helper 失败。
+        """
+        return self._call_helper(
+            {"action": "sacct", "job_id": str(job_id).strip()}
+        )
+
+    def sacct_available(self) -> bool:
+        """
+        Return True if sacct is available on the remote cluster.
+
+        Caches the result for the lifetime of this backend instance.
+        """
+        if not hasattr(self, "_sacct_available_cache"):
+            try:
+                resp = self._call_helper({"action": "sacct_available"})
+                self._sacct_available_cache = bool(resp.get("available", False))
+            except SSHBackendError:
+                self._sacct_available_cache = False
+        return self._sacct_available_cache
 
 
 # ---------------------------------------------------------------------------
