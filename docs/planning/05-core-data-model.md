@@ -5,7 +5,7 @@
 1. **状态分离**：Slurm 作业状态（slurm_state） ≠ 提交尝试状态（attempt_state） ≠ 科学产物状态（artifact_state）。
 2. **不可变历史**：Intent 和 Attempt 一旦创建不可删除；状态可更新，但每次更新记录时间戳。
 3. **幂等性（v2 契约，以本节与 §5.2 为准）**：
-- `intent_key` 仅由 `command + workdir + input_manifest + expected_artifacts + canonical_payload` 构成，**不包含** time_limit、resources、labels、run_id、attempt、timestamp、job_id。
+- `intent_key` 仅由 `command + workdir + input_manifest + canonical_payload` 构成，**不包含** expected_artifacts（验收口径，按 attempt 记录；用户决定，见 13-open-decisions D-AC）、time_limit、resources、labels、run_id、attempt、timestamp、job_id。
 - 相同 intent_key 返回同一记录；重复请求对已有 **活跃/UNKNOWN** 的 attempt 返回原记录并加 warning；其他情况按 §6 表处理。
 - 若仅 resources（CPU/GPU/Mem/time_limit/nodelist）变化，`resource_fingerprint` 改变但 `intent_key` 不变。
 4. **三态提交结果**：SUBMITTED（确认）/ REJECTED（明确拒绝）/ SUBMISSION_UNKNOWN（无法确定）。
@@ -363,11 +363,8 @@ canonical = {
     "command": command if isinstance(command, list) else command.strip(),  # argv 列表优先
     "workdir": posixpath.normpath(workdir),         # 远端 POSIX 绝对路径；不得用 Windows os.path.abspath
     "input_manifest": {k: v for k, v in sorted((input_manifest or {}).items())},  # 相对路径 → sha256
-    "expected_artifacts": sorted(
-        ({"path": a["path"], "checker": a.get("checker")} for a in (expected_artifacts or [])),
-        key=lambda x: x["path"]),
     "intent_salt": intent_salt,                     # 默认 None；用户可显式区分"同内容的不同科学任务"
-    # 不包含：labels、resources、env_setup、run_id、attempt_number、时间戳、job_id、checker 版本
+    # 不包含：expected_artifacts、labels、resources、env_setup、run_id、attempt_number、时间戳、job_id、checker 版本
 }
 payload = json.dumps(canonical, sort_keys=True, separators=(',', ':'))
 intent_key = hashlib.sha256(payload.encode('utf-8')).hexdigest()
@@ -398,7 +395,8 @@ resource_fingerprint = sha256(json(...))
 | 变化 | intent_key | resource_fingerprint | 提交行为 |
 |---|---|---|---|
 | 仅改内存、核数、time_limit、nodelist | 不变 | 改变 | 有活跃/UNKNOWN attempt → 返回原记录 + warning；否则按 §6 表处理 |
-| 改 command、input_manifest、expected_artifacts、workdir | 改变 | 视情况 | 新 intent |
+| 改 command、input_manifest、workdir | 改变 | 视情况 | 新 intent |
+| 仅改 expected_artifacts（验收口径） | 不变 | 不变 | 复用原 attempt，不重提；按新口径重新验收，产物记录写在 attempt 下 |
 | 改 labels、job_name、run_id | 不变 | 不变 | 不构成新 attempt |
 | 用户 force=True | 不变 | 任意 | 新 attempt（需 reason；活跃/UNKNOWN 时仍拒绝） |
 
@@ -501,7 +499,7 @@ def get_checker(name: str) -> ArtifactChecker:
 
 | ht-vasp 概念 | Run Ledger | 说明 |
 |---|---|---|
-| intent_key | intent_key | 相同 command/workdir/input_manifest/expected_artifacts → 同一 intent_key；ht-vasp 旧 key 含 time_limit（配置指纹），需 canonicalize 对齐 |
+| intent_key | intent_key | 相同 command/workdir/input_manifest → 同一 intent_key（expected_artifacts 不参与）；ht-vasp 旧 key 含 time_limit（配置指纹），需 canonicalize 对齐 |
 | state ∈ {planned, submitting, submitted, active, completed, failed, reconcile_required} | attempt_state + slurm_state 分离 | ht-vasp 混在一起 |
 | ledger entry | intent + attempt + job_record | 分三表 |
 | `--comment=htvasp-intent:{key}` | `--comment=rl:{attempt_token}` | token 粒度更细（attempt 级） |

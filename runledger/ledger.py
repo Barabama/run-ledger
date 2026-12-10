@@ -999,6 +999,12 @@ class SlurmJobManagerLedger:
                 attempt_token=attempt.attempt_token,
             )
 
+        # 验收口径按 attempt 记录（不参与 intent_key）
+        if intent.expected_artifacts:
+            self.record_artifacts(
+                str(attempt.attempt_id), intent.expected_artifacts, replace=True
+            )
+
         # 调用后端 sbatch
         try:
             job_id = self.backend.sbatch(script_path, str(attempt.attempt_token))

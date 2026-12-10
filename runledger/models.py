@@ -18,7 +18,9 @@ ledger and by every Slurm backend:
 Design invariants
 -----------------
 * ``intent_key`` is derived exclusively from the *logical computation*:
-  ``command``, ``workdir``, ``input_manifest`` and ``expected_artifacts``.
+  ``command``, ``workdir`` and ``input_manifest``.  ``expected_artifacts``
+  describe how a result is accepted, not what is computed: they are recorded
+  per attempt and never enter the key.
   Resources, time limits, run ids, attempt numbers, timestamps and job ids
   never enter the key (v2 contract, see docs/planning/05-core-data-model.md).
 * Two attempts of the same intent with different resources share an
@@ -597,10 +599,10 @@ class Intent:
     计算意图 / The logical computation requested by the caller.
 
     An intent is *what* to run, not *how much* of it or *when*.  Its
-    :meth:`intent_key` therefore hashes only ``command``, ``workdir``,
-    ``input_manifest`` and ``expected_artifacts``.  Resource changes create a
-    new attempt of the same intent; command/manifest/artifact changes create
-    a new intent.
+    :meth:`intent_key` therefore hashes only ``command``, ``workdir`` and
+    ``input_manifest``.  Resource changes create a new attempt of the same
+    intent; command/workdir/manifest changes create a new intent.
+    ``expected_artifacts`` are acceptance criteria recorded per attempt.
 
     Attributes:
         command: Shell 命令（例如 ``"pw.x < pwscf.in > pwscf.out"``）。
@@ -703,6 +705,8 @@ class Intent:
         * ``resources`` / ``time_limit``（资源不改变计算本质）
         * ``run_id``、``attempt``、timestamps（执行元数据）
         * ``job_id``、``labels``（Slurm 生成的标识）
+        * ``expected_artifacts``（验收口径，按 attempt 记录；改动后重新验收，
+          不重新提交）
         * ``description``（纯文档字段）
 
         Returns:
@@ -712,10 +716,6 @@ class Intent:
             "command": self.command,
             "workdir": self.workdir,
             "input_manifest": self.input_manifest,
-            "expected_artifacts": [
-                {"name": a.name, "path_pattern": a.path_pattern}
-                for a in self.expected_artifacts
-            ],
         }
         json_str = json.dumps(key_data, sort_keys=True, default=str)
         return hashlib.sha256(json_str.encode("utf-8")).hexdigest()[:16]

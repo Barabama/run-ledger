@@ -91,32 +91,28 @@ def test_intent_manifest_order_does_not_matter():
         pytest.param({"command": "bash other.sh"}, id="command"),
         pytest.param({"workdir": "/data/other"}, id="workdir"),
         pytest.param({"input_manifest": {"a.dat": "h1"}}, id="input_manifest"),
-        pytest.param({"expected_artifacts": []}, id="expected_artifacts"),
     ],
 )
 def test_intent_key_v2_single_field_changes(change):
-    """v2：每次只改一个语义字段，key 必须改变。
-
-    包含 expected_artifacts：当前实现的 key 也覆盖产物名称与路径模式，
-    这里保留该行为的证据（与用户描述中“只列三项”略有差异）。
-    """
+    """v2：每次只改 command / workdir / input_manifest 之一，key 必须改变。"""
     base = _rich_intent()
     fields = {
         "command": base.command,
         "workdir": base.workdir,
         "input_manifest": base.input_manifest,
-        "expected_artifacts": base.expected_artifacts,
     }
     fields.update(change)
     changed = Intent(**fields)
     assert changed.intent_key() != base.intent_key()
 
 
-def test_intent_artifact_description_does_not_change_key():
-    """纯文档字段（Artifact.description）不参与 intent_key。"""
+def test_expected_artifacts_do_not_change_key():
+    """验收口径（expected_artifacts，含 description）不参与 intent_key。"""
     one = Intent("echo", "/tmp", expected_artifacts=[Artifact("out", "*.txt", "first")])
     two = Intent("echo", "/tmp", expected_artifacts=[Artifact("out", "*.txt", "second")])
-    assert one.intent_key() == two.intent_key()
+    other = Intent("echo", "/tmp", expected_artifacts=[Artifact("log", "*.log")])
+    none = Intent("echo", "/tmp")
+    assert one.intent_key() == two.intent_key() == other.intent_key() == none.intent_key()
 
 
 def test_intent_key_v2_resources_do_not_change_key(temp_db):

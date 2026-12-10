@@ -221,3 +221,20 @@ def test_reopen_sees_committed_rows(db_path, fake_backend, make_intent):
     assert len(history) == 1
     assert history[0].job_id == "9"
     assert history[0].state is AttemptState.QUEUED
+
+
+def test_changed_acceptance_criteria_reuse_attempt_and_do_not_resubmit(ledger, make_intent, script_path):
+    """改 expected_artifacts 不产生新 intent，也不重复 sbatch；产物按 attempt 记录。"""
+    from runledger.models import Artifact
+
+    first_intent = make_intent(expected_artifacts=[Artifact("out", "*.out")])
+    second_intent = make_intent(expected_artifacts=[Artifact("log", "*.log")])
+    assert first_intent.intent_key() == second_intent.intent_key()
+
+    first = ledger.submit(first_intent, ResourceSpec(), script_path)
+    again = ledger.submit(second_intent, ResourceSpec(), script_path)
+
+    assert again.attempt_id == first.attempt_id
+    assert ledger.backend.sbatch_calls == 1
+    recorded = ledger.get_artifacts(str(first.attempt_id))
+    assert [a["name"] for a in recorded] == ["out"]
