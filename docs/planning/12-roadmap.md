@@ -12,7 +12,7 @@
 
 ## Phase 1：Core extraction（纯本地，无集群操作）
 
-目标：`runledger-core` 包，stdlib-only，完整单测。
+目标：`run-ledger` 包（导入名 `runledger`），stdlib-only，完整单测。
 
 | 任务 | 说明 | 验收 |
 |---|---|---|

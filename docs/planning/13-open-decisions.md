@@ -23,9 +23,10 @@
 
 | ID | 问题 | 状态 | 阻塞 |
 |---|---|---|---|
-| N01 | PyPI `runledger` 已被占用（财务工具）——最终发布名称 | 未决定，候选：`slurm-ledger` / `hpc-run-ledger` / `runledger-hpc` | 1.0.0 |
-| N02 | `run-ledger` / `slurm-job-manager` / `slurm-ledger` 注册状态 | 均返回 404，不代表可用；正式发布前需 `pip install` 验证 | 1.0.0 |
+| N01 | PyPI `runledger` 已被占用（财务工具）——最终发布名称 | 用户已决定：发布名 `run-ledger`，导入名 `runledger`；`pyproject.toml` 已改。可注册性 `UNKNOWN`（查到 404 不代表可注册），正式发布前需验证 | 1.0.0 |
+| N02 | `run-ledger` / `slurm-job-manager` / `slurm-ledger` 注册状态 | 均返回 404，不代表可用；`run-ledger` 已选定，发布前需 `pip install` 与 PyPI 命名规则验证 | 1.0.0 |
 | N03 | GitHub 仓库创建：是否公开，何时公开 | 远端 `Barabama/run-ledger` 已创建并连接本地 remote；`git ls-remote` 尚未验证 refs，状态 `UNKNOWN`；发布内容前需审阅并提交 | 1.0.0 |
+| D-AC | `expected_artifacts` 是否参与 `intent_key` | 用户已批准：移出 key，只按 attempt 记录；验收口径变化时重新验收、不重提。代码、测试、05 文档已同步 | 已解决 |
 | N04 | License 选择 | 用户已选择 MIT；`LICENSE` 文件已在工作树中（未提交） | 已解决 |
 
 ---

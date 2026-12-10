@@ -3,7 +3,7 @@ requires = ["setuptools>=68", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "runledger-core"
+name = "run-ledger"
 version = "0.0.1"
 description = "Traceable Slurm job lifecycle management for scientific computing and AI agents"
 readme = "README.md"
