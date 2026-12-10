@@ -50,7 +50,9 @@ class FakeRunner:
         self.returncode = 0
         return self
 
-    def __call__(self, cmd, input=None, capture_output=None, text=None, timeout=None):
+    def __call__(
+        self, cmd, input=None, capture_output=None, text=None, timeout=None, encoding=None, errors=None, universal_newlines=None
+    ):
         self.calls.append({"cmd": list(cmd), "timeout": timeout})
         if input is not None:
             self.request = json.loads(input)

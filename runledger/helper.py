@@ -649,6 +649,138 @@ def _action_cancel(args: Mapping[str, Any]) -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# sacct integration (clusters with slurmdbd)
+# ---------------------------------------------------------------------------
+
+_SACCT_STATE_MAP = {
+    "COMPLETED": "COMPLETED_UNVALIDATED",
+    "FAILED": "FAILED",
+    "TIMEOUT": "TIMEOUT",
+    "NODE_FAIL": "NODE_FAIL",
+    "CANCELLED": "CANCELLED",
+    "CANCELLED+": "CANCELLED",
+    "OUT_OF_MEMORY": "FAILED",
+    "BOOT_FAIL": "NODE_FAIL",
+    "PREEMPTED": "FAILED",
+    "RUNNING": "RUNNING",
+    "PENDING": "QUEUED",
+    "REQUEUED": "QUEUED",
+    "SUSPENDED": "QUEUED",
+}
+
+
+def _sacct_available() -> bool:
+    """Return True if sacct is on PATH and appears usable."""
+    import shutil
+
+    return shutil.which("sacct") is not None
+
+
+def _sacct_query(job_id: str) -> Dict[str, Any]:
+    """
+    Query a single job via sacct.
+
+    Returns a response dict with:
+      found (bool), state (str|None), exit_code (str|None),
+      start (str|None), end (str|None), elapsed (str|None).
+
+    Never raises; failures return success=False.
+    """
+    if not _sacct_available():
+        return _ok(found=False, reason="sacct not available")
+
+    # --parsable2 uses | as delimiter, no trailing |
+    # We request both the main job and the .batch step; we keep only the main row.
+    fmt = "JobID,State,ExitCode,Start,End,Elapsed"
+    cmd = [
+        "sacct",
+        "--noheader",
+        "--parsable2",
+        f"--format={fmt}",
+        "--jobs",
+        str(job_id),
+    ]
+    try:
+        result = _run(cmd, timeout=15)
+    except subprocess.TimeoutExpired:
+        return _error("sacct 超时", "unknown")
+    except OSError as exc:
+        return _error(f"sacct 不可用：{exc}", "unknown")
+
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()[-2000:]
+        return _error(f"sacct 失败（exit {result.returncode}）：{detail}", "unknown")
+
+    lines = [l for l in (result.stdout or "").splitlines() if l.strip()]
+    if not lines:
+        return _ok(found=False, reason="sacct 无记录")
+
+    # Pick the main job row (JobID without a dot).
+    for line in lines:
+        parts = line.split("|")
+        if len(parts) < 2:
+            continue
+        row_job_id = parts[0].strip()
+        # Skip .batch, .extern, .0, etc.
+        if "." in row_job_id:
+            continue
+        raw_state = parts[1].strip().split(" ")[0]  # strip CANCELLED by signal
+        mapped = _SACCT_STATE_MAP.get(raw_state.upper(), "RUNNING")
+        return _ok(
+            found=True,
+            state=mapped,
+            slurm_state=raw_state,
+            exit_code=parts[2].strip() if len(parts) > 2 else None,
+            start=parts[3].strip() if len(parts) > 3 else None,
+            end=parts[4].strip() if len(parts) > 4 else None,
+            elapsed=parts[5].strip() if len(parts) > 5 else None,
+        )
+
+    return _ok(found=False, reason="sacct 无主记录行")
+
+
+def _action_sacct(args: Mapping[str, Any]) -> Dict[str, Any]:
+    job_id = args.get("job_id")
+    if not job_id:
+        return _error("缺少 job_id")
+    return _sacct_query(str(job_id).strip())
+
+
+def _action_sacct_available(_args: Mapping[str, Any]) -> Dict[str, Any]:
+    return _ok(available=_sacct_available())
+
+
+def _squeue_by_job_id(job_id: str) -> Dict[str, Any]:
+    """Query squeue for a specific job_id (not by token)."""
+    cmd = ["squeue", "--noheader", f"--format={_SQUEUE_FORMAT}", "--jobs", job_id]
+    try:
+        result = _run(cmd, timeout=15)
+    except subprocess.TimeoutExpired:
+        return _error("squeue 超时", "unknown")
+    except OSError as exc:
+        return _error(f"squeue 不可用：{exc}", "unknown")
+
+    # squeue exits non-zero when job_id is not found (job completed/vanished)
+    # That is NOT a query failure — it means the job is not live.
+    if result.returncode not in (0, 1):
+        detail = (result.stderr or result.stdout or "").strip()[-2000:]
+        return _error(
+            f"squeue 失败（exit {result.returncode}）：{detail}", "unknown"
+        )
+
+    jobs = _parse_squeue(result.stdout)
+    jobs = [j for j in jobs if j.get("job_id") == job_id]
+    return _ok(jobs=jobs, matched=len(jobs))
+
+
+def _action_squeue_job(args: Mapping[str, Any]) -> Dict[str, Any]:
+    job_id = args.get("job_id")
+    if not job_id:
+        return _error("缺少 job_id")
+    return _squeue_by_job_id(str(job_id).strip())
+
+
+# ---------------------------------------------------------------------------
 # Entry points
 # ---------------------------------------------------------------------------
 
@@ -676,6 +808,12 @@ def handle_request(
             return _action_state(args, path)
         if action == "cancel":
             return _action_cancel(args)
+        if action == "sacct":
+            return _action_sacct(args)
+        if action == "sacct_available":
+            return _action_sacct_available(args)
+        if action == "squeue_job":
+            return _action_squeue_job(args)
         return _error(f"未知 action：{action!r}")
     except Exception as exc:  # pragma: no cover - 兜底
         logger.exception("请求处理异常")

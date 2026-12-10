@@ -24,7 +24,7 @@ class FakeRunner:
         self.calls = []
         self.error = None
 
-    def __call__(self, cmd, input=None, capture_output=None, text=None, timeout=None):
+    def __call__(self, cmd, input=None, capture_output=None, text=None, timeout=None, encoding=None, errors=None, universal_newlines=None):
         self.calls.append({"cmd": list(cmd), "timeout": timeout})
         if self.error is not None:
             raise self.error
