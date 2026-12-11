@@ -1,47 +1,47 @@
 """
 Run Ledger 集群配置管理
 
-从 ``~/.runledger/credentials.yaml`` 加载集群配置，支持多集群切换。
+从 ``~/.runledger/credentials.toml`` 加载集群配置，支持多集群切换。
+使用 ``tomllib``（Python 3.11+ 标准库）读取，零第三方依赖。
 
 配置文件格式
 ------------
 
-.. code-block:: yaml
+.. code-block:: toml
 
-    default: 429pro
-    clusters:
-      429pro:
-        host: 10.144.144.1
-        user: mcmf429
-        identity_file: ~/.ssh/id_rsa_429
-        ledger_path: /nfs_hdd/2025/gaominliang/.runledger/ledger.db
-        helper_command: python3 -m runledger.helper
-        timeout_sec: 30
-        submit_timeout_sec: 180
-        sacct_available: false
+    default = "429pro"
 
-      B5070:
-        host: 10.144.144.11
-        user: mcmf507
-        identity_file: ~/.ssh/id_rsa_b5070
-        ledger_path: /nfs_hdd/2025/gaominliang/.runledger/ledger.db
-        helper_command: python3 -m runledger.helper
-        timeout_sec: 30
-        submit_timeout_sec: 180
-        sacct_available: false
+    [clusters.429pro]
+    host = "10.144.144.1"
+    user = "mcmf429"
+    identity_file = "~/.ssh/id_rsa_429"
+    ledger_path = "/nfs_hdd/2025/gaominliang/.runledger/ledger.db"
+    helper_command = "python3 -m runledger.helper"
+    timeout_sec = 30
+    submit_timeout_sec = 180
+    sacct_available = false
+
+    [clusters.B5070]
+    host = "10.144.144.11"
+    user = "mcmf507"
+    identity_file = "~/.ssh/id_rsa_b5070"
+    ledger_path = "/nfs_hdd/2025/gaominliang/.runledger/ledger.db"
+    helper_command = "python3 -m runledger.helper"
+    timeout_sec = 30
+    submit_timeout_sec = 180
+    sacct_available = false
 """
 
 from __future__ import annotations
 
 import os
 import shutil
+import tomllib
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-import yaml
-
 DEFAULT_CONFIG_DIR = Path(os.environ.get("RUNLEDGER_CONFIG_DIR", "~/.runledger"))
-DEFAULT_CONFIG_FILE = DEFAULT_CONFIG_DIR / "credentials.yaml"
+DEFAULT_CONFIG_FILE = DEFAULT_CONFIG_DIR / "credentials.toml"
 
 # 默认集群配置（当配置文件不存在时使用）
 DEFAULT_CLUSTERS = {
@@ -70,6 +70,55 @@ DEFAULT_CLUSTERS = {
 
 class ConfigError(RuntimeError):
     """配置加载错误。"""
+
+
+# ---------------------------------------------------------------------------
+# TOML writer helpers (stdlib-only, no tomli_w dependency)
+# ---------------------------------------------------------------------------
+
+
+def _toml_value(val: Any) -> str:
+    """Render a scalar Python value as a TOML literal."""
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, int):
+        return str(val)
+    if isinstance(val, float):
+        return repr(val)
+    if isinstance(val, str):
+        # Escape backslashes and double-quotes for a basic TOML string.
+        escaped = val.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+    raise TypeError(f"Unsupported TOML value type: {type(val)!r}")
+
+
+def _write_toml_config(data: Dict[str, Any], f) -> None:
+    """
+    Serialise the Run Ledger config dict as TOML.
+
+    Expected shape::
+
+        {
+            "default": "429pro",          # optional
+            "clusters": {
+                "429pro": { <flat scalar fields> },
+                ...
+            }
+        }
+
+    None values are omitted (TOML has no null).
+    """
+    default = data.get("default")
+    if default is not None:
+        f.write(f"default = {_toml_value(default)}\n")
+
+    for cluster_name, cluster_cfg in data.get("clusters", {}).items():
+        f.write(f"\n[clusters.{cluster_name}]\n")
+        for key, val in cluster_cfg.items():
+            if val is None:
+                continue  # skip unset fields; load() uses .get() defaults
+            f.write(f"{key} = {_toml_value(val)}\n")
+
 
 
 class ClusterConfig:
@@ -154,10 +203,10 @@ class Config:
     @classmethod
     def load(cls, config_path: Optional[Path] = None) -> Config:
         """
-        从 YAML 文件加载配置。
+        从 TOML 文件加载配置。
 
         Args:
-            config_path: 配置文件路径。None 时使用 ``~/.runledger/credentials.yaml``。
+            config_path: 配置文件路径。None 时使用 ``~/.runledger/credentials.toml``。
 
         Returns:
             Config 实例。
@@ -175,9 +224,9 @@ class Config:
             return cls.from_defaults()
 
         try:
-            with open(config_path, "r", encoding="utf-8") as f:
-                data = yaml.safe_load(f) or {}
-        except yaml.YAMLError as exc:
+            with open(config_path, "rb") as f:
+                data = tomllib.load(f)
+        except tomllib.TOMLDecodeError as exc:
             raise ConfigError(f"配置文件格式错误: {exc}") from exc
 
         clusters = {}
@@ -256,7 +305,7 @@ class Config:
 
     def save(self, config_path: Optional[Path] = None) -> None:
         """
-        保存配置到 YAML 文件。
+        保存配置到 TOML 文件（stdlib-only，无第三方依赖）。
 
         Args:
             config_path: 配置文件路径。None 时使用加载时的路径。
@@ -270,7 +319,7 @@ class Config:
         config_path = Path(config_path)
         config_path.parent.mkdir(parents=True, exist_ok=True)
 
-        data = {
+        data: Dict[str, Any] = {
             "clusters": {
                 name: cfg.to_dict()
                 for name, cfg in self.clusters.items()
@@ -280,7 +329,7 @@ class Config:
             data["default"] = self.default_cluster
 
         with open(config_path, "w", encoding="utf-8") as f:
-            yaml.dump(data, f, default_flow_style=False, allow_unicode=True)
+            _write_toml_config(data, f)
 
     def ensure_config_dir(self) -> Path:
         """确保配置目录存在，返回目录路径。"""

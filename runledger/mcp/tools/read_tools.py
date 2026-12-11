@@ -225,7 +225,9 @@ async def rl_doctor(
     # (returned, not raised, so the agent sees the raw reason).
     healthy = False
     if isinstance(result, dict):
-        healthy = bool(result.get("ok", result.get("ssh_ok", False)))
+        # Real helper ping response shape (helper.py):
+        #   {"success": True, "pong": True, "version": 1, "ledger_path": ..., "error": None}
+        healthy = result.get("success") is True and result.get("pong") is True
         return _to_json({**result, "cluster": cluster, "ok": healthy})
     if result is not None:
         healthy = bool(result)

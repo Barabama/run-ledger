@@ -85,14 +85,21 @@ def mcp(tmp_path):
 
 
 def test_m01_rl_doctor_ok_when_ping_succeeds(mcp):
-    mcp.backend._call_helper.return_value = {"ok": True, "helper_version": 3}
+    # Use the real helper ping response shape (helper.py:799-800).
+    mcp.backend._call_helper.return_value = {
+        "success": True,
+        "pong": True,
+        "version": 1,
+        "ledger_path": None,
+        "error": None,
+    }
 
     payload = _call(mcp.server, "rl_doctor", {"cluster": CLUSTER})
 
     assert payload["ok"] is True
     assert payload["cluster"] == CLUSTER
-    assert payload["helper_version"] == 3
-    assert "error" not in payload
+    assert payload.get("version") == 1
+    assert payload.get("error") is None
     mcp.backend._call_helper.assert_called_once()
     request = mcp.backend._call_helper.call_args.args[0]
     assert request == {"action": "ping"}

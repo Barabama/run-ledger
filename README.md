@@ -1,28 +1,175 @@
 # Run Ledger
 
-可追溯的 Slurm 作业生命周期管理，面向 Python 科学计算生态与 AI Agent。
+Traceable Slurm job lifecycle management for Python scientific computing and AI agents.
 
-## 特性（规划中）
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![Development Status: Pre-Alpha](https://img.shields.io/badge/status-pre--alpha-orange.svg)](#current-status)
 
-- **stdlib-only 核心**：无运行时第三方依赖
-- **幂等提交**：`intent_key`（命令 + 工作目录 + 输入清单 + 预期产物）
-- **三态提交**：`SUBMITTED` / `REJECTED` / `SUBMISSION_UNKNOWN`
-- **按 token 对账**：`sbatch --comment rl:<token>`，不依赖 `sacct`
-- **SQLite 账本**：权威账本位于登录节点，Windows 客户端经 SSH 访问
-- **产物验收**：预期产物独立注册检查器
+## What it is
 
-## 安装（开发）
+- A **thin, traceable lifecycle layer** on top of Slurm: intent → submission → state → recovery → artifact acceptance.
+- **Idempotent submission**: the same logical computation (command + workdir + input manifest) never silently runs twice.
+- **Recoverable by construction**: if `sbatch` succeeds but the SSH connection drops, the attempt can be reconciled by its job comment without needing `sacct`.
+- **Framework-agnostic**: no dependency on ASE, pymatgen, VASP, or Quantum ESPRESSO; the core is standard library only.
+- **Agent-friendly**: an MCP server (read + preview layers) lets Claude Desktop and other MCP clients inspect jobs safely.
+
+## What it is NOT
+
+- Not a workflow/DAG engine — it does not orchestrate multi-job pipelines.
+- Not a scheduler and not a replacement for `sbatch` / `squeue` / `scancel`.
+- Not a web portal or multi-cluster manager — configured clusters are reached over SSH from the client machine.
+- Not production-ready: pre-alpha, and the MCP layer currently has no write tools.
+
+## Current status
+
+**Phase 2 complete — v0.0.1.** The data model, SQLite-backed local ledger, in-memory Slurm simulator, CLI, and SSH backend are in place. The MCP server ships L0 (read-only) and L1 (preview) tools only. Write tooling and the cluster-side SQLite ledger are scheduled for v0.4.0.
+
+## Quick install
+
+Requires **Python 3.11+** and a POSIX shell for the cluster helper.
 
 ```bash
+git clone <this-repo>
+cd run-ledger
 python -m venv .venv
 .venv/Scripts/activate        # Windows
 pip install -e ".[dev]"
+pytest
 ```
 
-## 状态
+For the MCP server, install the extra: `pip install -e ".[mcp]"`.
 
-Phase 1（数据模型、指纹、SQLite 账本、Fake 后端）骨架。CLI 命令将在 Phase 2 提供。
+## 5-minute quickstart
 
-## 许可
+No SSH or real Slurm needed — `FakeSlurmBackend` simulates `sbatch` / `squeue`
+in memory, including delay, rejection, unknown outcome, and job disappearance.
 
-MIT。见 `LICENSE`。
+```python
+import tempfile
+from pathlib import Path
+
+from runledger import Artifact, Intent, ResourceSpec
+from runledger.backends.fake_slurm import FakeSlurmBackend
+from runledger.ledger import SlurmJobManagerLedger
+
+with tempfile.TemporaryDirectory() as tmp:
+    backend = FakeSlurmBackend(latency_sec=0.0)
+    ledger = SlurmJobManagerLedger(str(Path(tmp) / "ledger.db"), backend)
+
+    intent = Intent(
+        command="pw.x < pwscf.in > pwscf.out 2>&1",
+        workdir="/nfs_hdd/2025/example/job123",
+        input_manifest={"pwscf.in": "sha256:placeholder"},
+        expected_artifacts=[Artifact(name="pwscf_out", path_pattern="pwscf.out")],
+    )
+    resources = ResourceSpec(
+        cpu=4, memory_gb=16, time_limit_min=120,
+        partition="partCPU", job_name="demo-qe",
+    )
+
+    script = Path(tmp) / "job.sh"
+    script.write_text("#!/bin/bash\necho hello\n", encoding="utf-8")
+
+    result = ledger.submit(intent, resources, str(script))
+    print(result.state.value, result.job_id)      # -> queued 1000
+
+    recon = ledger.reconcile(intent.intent_key())
+    print(recon.matched, recon.job_id)            # -> 1 1000
+```
+
+A runnable version is in `examples/basic_submit.py`.
+
+## CLI
+
+| Command | Group | What it does |
+|---|---|---|
+| `runledger status <target>` | read | Slurm/attempt status for an attempt id, intent key, or job id |
+| `runledger list` | read | List intents and attempts |
+| `runledger show <intent_key>` | read | Show the full intent and its attempt history |
+| `runledger logs <attempt_id>` | read | Tail a job's log |
+| `runledger artifacts <attempt_id>` | read | List expected artifacts and acceptance state |
+| `runledger validate <attempt_id>` | read | Run artifact acceptance checks |
+| `runledger collect` | read | Collect finished job artifacts |
+| `runledger doctor` | read | Connectivity and helper self-check |
+| `runledger submit <spec.toml> [--yes] [--force]` | write | Submit a job (dry-run unless `--yes`) |
+| `runledger cancel <target>` | write | Cancel a job |
+| `runledger reconcile <target>` | write | Reconcile a `SUBMISSION_UNKNOWN` attempt by token |
+| `runledger resolve <attempt_id> --state <STATE>` | write | Manually resolve an ambiguous attempt |
+| `runledger config init\|check\|list` | config | Create, validate, or list cluster configs |
+| `runledger watch <job_id>... [--interval] [--timeout]` | watch | Poll jobs until a terminal state |
+
+v0.0.1 wires `status`, `doctor`, `submit`, `cancel`, `reconcile`, `watch`, and
+`config`. The remaining commands are declared in the CLI command registry but are
+not yet implemented.
+
+## MCP tools
+
+`runledger-mcp` exposes six tools over stdio. The server process runs on the
+client machine and drives the cluster's helper through `SSHBackend`; it never
+reads or writes the ledger itself.
+
+| Tool | Layer | Purpose |
+|---|---|---|
+| `rl_list` | L0 | List recent Slurm jobs (job id, state, name, partition) |
+| `rl_status` | L0 | Current Slurm status of one `job_id` |
+| `rl_show_intent` | L0 | Recorded attempt state for an `attempt_id` |
+| `rl_doctor` | L0 | SSH connectivity and helper health check |
+| `rl_preview_submit` | L1 | Build a submission preview and approval digest; does not submit |
+| `rl_preview_cancel` | L1 | Build a cancellation preview and approval digest; does not cancel |
+
+Preview tools return a one-time digest with a 15-minute TTL. A digest is an
+approval primitive, not an authorization: the agent must show the preview to
+the user and receive explicit confirmation before any future write tool may
+consume it.
+
+### Wiring into an MCP client
+
+```json
+{
+  "mcpServers": {
+    "run-ledger": {
+      "command": "runledger-mcp",
+      "args": []
+    }
+  }
+}
+```
+
+Place this block in Claude Desktop's config (`claude_desktop_config.json`) or
+your client's equivalent, with the environment that has the package installed.
+Tool calls take an explicit `cluster` name, resolved against
+`~/.runledger/credentials.toml` (override the directory with `RUNLEDGER_CONFIG_DIR`).
+
+## Architecture
+
+A Windows client runs the CLI or MCP server, which shells out to the system
+`ssh` client to reach the `429pro` login node; there, a long-lived helper
+process owns the authoritative ledger and invokes `sbatch` / `squeue` /
+`scancel`. The client is therefore stateless with respect to job state, and the
+helper — not the client — is the single writer of the ledger. Only normalized
+JSON crosses the SSH boundary.
+
+## Roadmap
+
+- **v0.4.0**
+  - Add the `rl_submit` write tool (L3) with digest verification on the helper side.
+  - Fix the MCP `DigestStore` singleton bug (the service creates a per-call store
+    instead of the shared singleton). Currently harmless because no write tool exists.
+  - Move the cluster-side ledger from a JSON file with a file lock to SQLite.
+- **Later**: `rl_reconcile` / `rl_validate` tools, `rl_cancel`, full audit log,
+  artifact collection.
+
+## Contributing
+
+Issues and pull requests are welcome. Before submitting:
+
+1. `pip install -e ".[dev]"` and run `pytest`.
+2. Keep the core stdlib-only; new runtime dependencies need a clear justification.
+3. Add tests for new behavior — the fake Slurm backend exists so tests run without a cluster.
+
+Please keep commits focused and describe the Slurm behavior being covered.
+
+## License
+
+MIT. See `LICENSE`.
