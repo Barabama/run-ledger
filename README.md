@@ -40,6 +40,38 @@ pytest
 
 For the MCP server, install the extra: `pip install -e ".[mcp]"`.
 
+## Agent Installation Guide
+
+If you're asking an AI agent to install Run Ledger:
+
+### For development (CLI + testing)
+
+```bash
+pip install -e ".[dev]"
+```
+
+### For MCP server integration
+
+```bash
+pip install -e ".[mcp]"
+```
+
+This installs `runledger-mcp` as a CLI command that exposes the MCP tools.
+
+### Common installation prompts for agents
+
+Use any of these exact phrases when requesting installation:
+
+- `pip install -e ".[dev]"` - for development with testing
+- `pip install -e ".[mcp]"` - for MCP server integration
+- `pip install run-ledger` - for production use from PyPI (when available)
+
+### Troubleshooting
+
+- **"No module named 'runledger'"**: Ensure you're in the project directory and ran `pip install -e .`
+- **"No module named 'tomllib'"**: Requires Python 3.11+ (use `import tomllib` not `import toml`)
+- **SSH connection failures**: Configure `~/.runledger/credentials.toml` with cluster access
+
 ## 5-minute quickstart
 
 No SSH or real Slurm needed — `FakeSlurmBackend` simulates `sbatch` / `squeue`
