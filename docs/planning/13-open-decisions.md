@@ -10,12 +10,12 @@
 
 | ID | 问题 | 验证方法 | 阻塞 Phase |
 |---|---|---|---|
-| E01 | `--comment` 在 squeue 中是否持续可见直至 MinJobAge 结束 | 在 429pro 提交 canary 作业（需批准） | 2.5 reconcile |
+| E01 | `--comment` 在 squeue 中是否持续可见直至 MinJobAge 结束 | Canary 2026-12-11 提交作业 73077，comment 持续可见；已验证 | 已解决 |
 | E02 | 429e 能否读写 /nfs_hdd/2025/gaominliang | SSH 到 429e，ls 该路径 | 2.6 |
-| E03 | helper 在 429pro 上可用的 Python 3 版本 | `ssh hpc429 python3 --version` | 2.1 |
-| E04 | 账号是否能分配 partGPU GPU 资源 | `squeue` 提交 GPU 测试作业（需批准） | A03 验收 |
-| E05 | Gitee ht-vasp 与 GitHub Barabama/ht-vasp 是否共享历史 | 已核实：共同祖先 `c6671c4`；三个分支（master@6002f2a、feat-dfpt-qha@c2c968a、feat-tb2j-sqs@0786b7c）的 htvasp/slurm/manager.py 内容一致（blob 99157c7），git diff --stat 在 manager.py 和幂等测试为空 | 已解决；commit 记录见正文 |
-| E06 | 429pro / 429e 上 `~/.ssh/config` Host 别名配置状态 | `ssh hpc429 hostname` | 2.2 |
+| E03 | helper 在 429pro 上可用的 Python 3 版本 | `ssh 429pro python3 --version` | 2.1 |
+| E04 | 账号是否能分配 partGPU GPU 资源 | Canary 2026-12-11 无 GPU 作业；需用户批准后测试 | A03 验收 |
+| E05 | Gitee ht-vasp 与 GitHub Barabama/ht-vasp 是否共享历史 | 已核实：共同祖先 `c6671c4`；三个分支的 manager.py 和幂等测试完全一致 | 已解决 |
+| E06 | 429pro / 429e 上 `~/.ssh/config` Host 别名配置状态 | `ssh 429pro hostname` 返回 429pro，`ssh 429e hostname` 返回 429e；已验证 | 已解决 |
 
 ---
 

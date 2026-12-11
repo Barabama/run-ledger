@@ -47,20 +47,20 @@ DEFAULT_CONFIG_FILE = DEFAULT_CONFIG_DIR / "credentials.toml"
 DEFAULT_CLUSTERS = {
     "429pro": {
         "host": "10.144.144.1",
-        "user": None,
-        "identity_file": None,
-        "ledger_path": None,
-        "helper_command": "python3 -m runledger.helper",
+        "user": "mcmf429",
+        "identity_file": None,  # Use default key from ssh config
+        "ledger_path": "/nfs_hdd/2025/gaominliang/.runledger/ledger.db",
+        "helper_command": "PYTHONPATH=/nfs_hdd/2025/gaominliang/runledger-src python3 -m runledger.helper",
         "timeout_sec": 30,
         "submit_timeout_sec": 180,
         "sacct_available": False,
     },
     "B5070": {
         "host": "10.144.144.11",
-        "user": None,
-        "identity_file": None,
-        "ledger_path": None,
-        "helper_command": "python3 -m runledger.helper",
+        "user": "mcmf507",
+        "identity_file": None,  # Use default key from ssh config
+        "ledger_path": "/nfs_hdd/2025/gaominliang/.runledger/ledger.db",
+        "helper_command": "PYTHONPATH=/nfs_hdd/2025/gaominliang/runledger-src python3 -m runledger.helper",
         "timeout_sec": 30,
         "submit_timeout_sec": 180,
         "sacct_available": False,
