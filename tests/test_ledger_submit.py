@@ -238,3 +238,105 @@ def test_changed_acceptance_criteria_reuse_attempt_and_do_not_resubmit(ledger, m
     assert ledger.backend.sbatch_calls == 1
     recorded = ledger.get_artifacts(str(first.attempt_id))
     assert [a["name"] for a in recorded] == ["out"]
+
+
+def test_validate_artifacts_reuses_attempt_on_artifacts_change(ledger, make_intent, script_path, tmp_path):
+    """改变 expected_artifacts 后不 resubmit，但 artifacts 记录可通过 record_artifacts 更新。"""
+    from runledger.models import Artifact
+
+    # 初始提交，expected_artifacts=[A]
+    first_intent = make_intent(expected_artifacts=[Artifact("out", "*.out")])
+    first = ledger.submit(first_intent, ResourceSpec(), script_path)
+    attempt_id = str(first.attempt_id)
+
+    # 初始 artifacts 记录为 out
+    artifacts_before = ledger.get_artifacts(attempt_id)
+    assert [a["name"] for a in artifacts_before] == ["out"]
+
+    # 通过 record_artifacts 更新到 [B]，replace=True 清空旧记录
+    ledger.record_artifacts(attempt_id, [Artifact("log", "*.log")], replace=True)
+    artifacts_after = ledger.get_artifacts(attempt_id)
+    assert [a["name"] for a in artifacts_after] == ["log"]
+
+    # 确认没有重复提交：重复 submit 返回相同 attempt_id（但返回的是 str，需要转换）
+    second = ledger.submit(first_intent, ResourceSpec(), script_path)
+    assert str(second.attempt_id) == attempt_id
+    assert ledger.backend.sbatch_calls == 1
+
+
+# ---------------------------------------------------------------------------
+# T-ART-BB: expected_artifacts 变更 → 重新验收，不重新提交
+# 完整生命周期黑盒测试（对应 D-AC 决策："验收口径变化时重新验收、不重提"）
+# ---------------------------------------------------------------------------
+
+
+def test_expected_artifacts_change_revalidation_without_resubmit(
+    ledger, make_intent, script_path
+):
+    """验收口径变化全生命周期：提交→作业完成→验收失败→更新口径→重新验收，全程只调一次 sbatch。
+
+    行为契约（D-AC 决策 / models.py intent_key v2）：
+    1. expected_artifacts 不进入 intent_key：不同口径 → 相同 key。
+    2. 活跃 attempt（QUEUED/RUNNING）期间再次 submit 返回原 attempt，不调 sbatch。
+    3. SUCCEEDED（终止态）后，submit 会新建 attempt（本测试不走此路径）。
+    4. record_artifacts(replace=True) 可以更新已有 attempt 的验收口径（→ UNCHECKED）。
+    5. update_artifact_validation 可对更新后的 artifact 重新判定，全程不触发 sbatch。
+    """
+    from runledger.models import Artifact, ArtifactValidationState, AttemptState
+
+    # ── 步骤 1: 提交，记录初始验收口径 ──
+    intent = make_intent(expected_artifacts=[Artifact("out", "pwscf.out")])
+    first = ledger.submit(intent, ResourceSpec(), script_path)
+    assert first.state == AttemptState.QUEUED
+    attempt_id = str(first.attempt_id)
+    assert ledger.backend.sbatch_calls == 1
+
+    # 验收口径已按 attempt 记录（UNCHECKED）
+    arts = ledger.get_artifacts(attempt_id)
+    assert [a["name"] for a in arts] == ["out"]
+    assert all(a["validation_state"] == "unchecked" for a in arts)
+
+    # ── 步骤 2: 活跃期间以不同口径再次 submit — 返回原 attempt，不重提 ──
+    revised_intent = make_intent(expected_artifacts=[Artifact("log", "run.log")])
+    assert revised_intent.intent_key() == intent.intent_key(), (
+        "expected_artifacts 不应影响 intent_key（v2 契约）"
+    )
+    second = ledger.submit(revised_intent, ResourceSpec(), script_path)
+    assert str(second.attempt_id) == attempt_id, "活跃期间应复用原 attempt"
+    assert ledger.backend.sbatch_calls == 1, "sbatch 只应调用一次"
+    # submit 早返回时不覆盖已有 artifacts
+    arts_after_active_resubmit = ledger.get_artifacts(attempt_id)
+    assert [a["name"] for a in arts_after_active_resubmit] == ["out"]
+
+    # ── 步骤 3: 模拟作业完成 ──
+    ledger.update_attempt_state(attempt_id, AttemptState.SUCCEEDED)
+    history = ledger.get_attempt_history(intent.intent_key())
+    assert any(h.state == AttemptState.SUCCEEDED for h in history)
+
+    # ── 步骤 4: 验收失败（文件名错误，pwscf.out 不存在）──
+    ledger.update_artifact_validation(
+        attempt_id, "out", ArtifactValidationState.INVALID, "file not found"
+    )
+    arts = ledger.get_artifacts(attempt_id)
+    assert arts[0]["validation_state"] == "invalid"
+    assert arts[0]["validation_error"] == "file not found"
+
+    # ── 步骤 5: 更新验收口径（record_artifacts，不 resubmit）──
+    ledger.record_artifacts(attempt_id, [Artifact("log", "run.log")], replace=True)
+    arts_updated = ledger.get_artifacts(attempt_id)
+    assert [a["name"] for a in arts_updated] == ["log"]
+    assert arts_updated[0]["validation_state"] == "unchecked", (
+        "更新后应重置为 UNCHECKED，等待重新验收"
+    )
+    # 确认没有新 sbatch
+    assert ledger.backend.sbatch_calls == 1
+
+    # ── 步骤 6: 新口径验收通过 ──
+    ledger.update_artifact_validation(
+        attempt_id, "log", ArtifactValidationState.VALID
+    )
+    arts_final = ledger.get_artifacts(attempt_id)
+    assert arts_final[0]["validation_state"] == "valid"
+
+    # ── 最终确认：全程只调一次 sbatch ──
+    assert ledger.backend.sbatch_calls == 1, "整个生命周期中 sbatch 只应调用一次"

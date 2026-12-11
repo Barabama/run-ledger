@@ -43,6 +43,7 @@
 | D06 | ht-vasp 使用的 JSON Ledger（GitHub 版本）是否需要导入迁移 | 本地 Gitee checkout 无 Ledger；GitHub 版有，但本机无此文件——暂不设计迁移 | 如发现迁移需求再议 |
 | D07 | helper 部署路径：~/ 还是 /nfs_hdd/2025/gaominliang/ | /nfs_hdd/2025/gaominliang/.runledger/（与 Ledger 同目录）；但 429e 能否访问 NFS 待 E02 确认 | 2.6 |
 | D08 | MCP server 运行位置：Windows 本地还是 429pro 上 | Windows 本地（客户端侧）；429pro 侧只跑 helper；若未来需要无头 Agent 可考虑 429pro MCP | 否（暂定） |
+| D09 | DigestStore 单例 vs 每次 service 实例化新建 | **已知 Bug，v0.4+ 修复**：`runledger/mcp/service.py:275` 创建 `self._digest_store = DigestStore()`（每次工具调用新建实例）；`server.py:54–57` `service_factory` 每次调用 `RunLedgerService` → 每次调用新建 `DigestStore`，导致跨调用的 digest 存储不共享。v0.3.0 无 L3 写工具，不影响当前功能。修复：`service.py:275` 改为 `get_digest_store()`（`digest_store.py:263–274` 已有双重检查锁单例）。 | 否（v0.4.0 修复） |
 
 ---
 
