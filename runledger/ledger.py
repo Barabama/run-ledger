@@ -90,6 +90,10 @@ _RETRY_WITHOUT_FORCE = frozenset({
     AttemptState.NOT_SUBMITTED,
 })
 
+_REUSABLE_STATES = frozenset({
+    AttemptState.QUEUED, AttemptState.RUNNING, AttemptState.SUCCEEDED,
+})
+
 # 尝试自动发现的旧 ht-vasp JSON Ledger 位置（只读导入，不修改源文件）
 _LEGACY_LEDGER_CANDIDATES = (
     "~/.htvasp/slurm_intent_ledger.json",
@@ -474,17 +478,14 @@ class SlurmJobManagerLedger:
         幂等获取或创建 attempt（整个决策在单个 BEGIN IMMEDIATE 事务内完成）。
 
         决策规则（对应设计文档 §6 幂等表）：
-        - 最新 attempt 为 SUBMISSION_PENDING / SUBMISSION_UNKNOWN /
-          NEEDS_RECONCILE：返回它，绝不自动重提（force 也不覆盖）
-        - 最新 attempt 为 QUEUED / RUNNING：返回它
-        - 最新 attempt 为 REJECTED / NOT_SUBMITTED：创建新 attempt
-        - 最新 attempt 为其余终态：force=True 时创建新 attempt，否则返回旧的
+        所有入口共用 create_attempt_if_none_active 的原子默认决策。
+        force=True 暂不支持，调用时抛出 ValueError。
 
         Args:
             intent_key: Intent fingerprint
             intent: Intent 对象；提供时会先注册（幂等），其 key 与
                 intent_key 不一致时抛出 ValueError
-            force: 是否允许在失败终态之后重试
+            force: 兼容参数，仅接受 False
             resource_fingerprint: 资源指纹（优先于 resource_spec）
             resource_spec: ResourceSpec，未给 fingerprint 时用它计算
 
@@ -494,6 +495,8 @@ class SlurmJobManagerLedger:
         Raises:
             ValueError: intent / resource_spec 与 intent_key 不匹配
         """
+        if force:
+            raise ValueError("force 重算策略尚未开放")
         if intent is not None:
             expected = intent.intent_key()
             if expected != intent_key:
@@ -507,93 +510,36 @@ class SlurmJobManagerLedger:
                 resource_spec.fingerprint() if resource_spec is not None else "unknown"
             )
 
-        attempt_id = str(uuid.uuid4())
-        attempt_token = str(uuid.uuid4())
-        created_at = datetime.now(timezone.utc)
-
-        with _get_db_connection(self.db_path, immediate=True) as conn:
-            # attempts.intent_key 有外键约束：intent 未注册时给出明确错误，
-            # 而不是让 sqlite3.IntegrityError 冒出来
-            intent_row = conn.execute(
-                "SELECT 1 FROM intents WHERE intent_key = ?", (intent_key,)
-            ).fetchone()
-            if intent_row is None:
-                raise ValueError(
-                    f"intent_key 未注册：{intent_key}；请先调用 create_intent() "
-                    f"或传入 intent 参数"
-                )
-
-            row = conn.execute(f"""
-                SELECT {_ATTEMPT_COLUMNS}
-                FROM attempts
-                WHERE intent_key = ?
-                ORDER BY attempt_number DESC
-                LIMIT 1
-            """, (intent_key,)).fetchone()
-
-            if row is not None:
-                latest = self._row_to_attempt(row)
-                # 进行中或等待对账的 attempt 一律复用：force 也不能覆盖
-                if latest.state in _ACTIVE_STATES or latest.state == AttemptState.NEEDS_RECONCILE:
-                    logger.debug(
-                        f"intent {intent_key} 最新 attempt #{latest.attempt_number} "
-                        f"处于 {latest.state.value}，复用"
-                    )
-                    return latest
-                retryable = (
-                    latest.state in _RETRY_WITHOUT_FORCE
-                    or (force and latest.state != AttemptState.SUCCEEDED)
-                )
-                if not retryable:
-                    logger.debug(
-                        f"intent {intent_key} 最新 attempt #{latest.attempt_number} "
-                        f"处于 {latest.state.value}（force={force}），复用"
-                    )
-                    return latest
-
-            max_row = conn.execute(
-                "SELECT MAX(attempt_number) FROM attempts WHERE intent_key = ?",
-                (intent_key,),
-            ).fetchone()
-            attempt_number = (max_row[0] or 0) + 1
-
-            conn.execute("""
-                INSERT INTO attempts
-                (attempt_id, attempt_number, attempt_token, intent_key, state,
-                 created_at, resource_fingerprint)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-            """, (
-                attempt_id,
-                attempt_number,
-                attempt_token,
-                intent_key,
-                AttemptState.SUBMISSION_PENDING.value,
-                created_at.isoformat(),
-                resource_fingerprint,
-            ))
-            conn.execute("""
-                INSERT INTO attempt_states (attempt_id, state, reason, recorded_at)
-                VALUES (?, ?, ?, ?)
-            """, (
-                attempt_id,
-                AttemptState.SUBMISSION_PENDING.value,
-                "attempt created",
-                created_at.isoformat(),
-            ))
-
-        logger.info(
-            f"已创建 attempt #{attempt_number}（intent={intent_key}，"
-            f"token={attempt_token[:8]}...）"
+        attempt, _created = self.create_attempt_if_none_active(
+            intent_key, resource_fingerprint
         )
-        return Attempt(
-            attempt_id=uuid.UUID(attempt_id),
-            attempt_number=attempt_number,
-            attempt_token=uuid.UUID(attempt_token),
-            intent_key=intent_key,
-            state=AttemptState.SUBMISSION_PENDING,
-            created_at=created_at,
-            resource_fingerprint=resource_fingerprint,
-        )
+        return attempt
+
+    def _active_attempt(self, conn, intent_key: str) -> Optional[Attempt]:
+        states = [state.value for state in _ACTIVE_STATES | {AttemptState.NEEDS_RECONCILE}]
+        placeholders = ",".join("?" for state in states)
+        row = conn.execute(f"""
+            SELECT {_ATTEMPT_COLUMNS} FROM attempts
+            WHERE intent_key = ? AND state IN ({placeholders})
+            ORDER BY attempt_number DESC LIMIT 1
+        """, (intent_key, *states)).fetchone()
+        return self._row_to_attempt(row) if row is not None else None
+
+    @staticmethod
+    def _decision_error(attempt: Attempt) -> Optional[str]:
+        state = attempt.state
+        if state in {
+            AttemptState.SUBMISSION_PENDING, AttemptState.SUBMISSION_UNKNOWN,
+            AttemptState.NEEDS_RECONCILE,
+        }:
+            return f"attempt 状态 {state.value} 未决；必须先 reconcile，禁止重提"
+        if state in (AttemptState.COMPLETED_UNVALIDATED, AttemptState.FINISHED_UNVERIFIED):
+            return f"attempt 状态 {state.value}，请先 validate"
+        if state == AttemptState.LOST:
+            return f"attempt 状态 {state.value}，请先人工 resolve"
+        if state not in _REUSABLE_STATES:
+            return f"attempt 状态 {state.value} 默认阻止重提"
+        return None
 
     def record_job_id(self, attempt_id: str, job_id: str) -> bool:
         """
@@ -746,30 +692,8 @@ class SlurmJobManagerLedger:
         Returns:
             Attempt 对象或 None
         """
-        # 进行中 + 需要人工对账的 attempt 都算"活跃"：
-        # 前者继续跟踪，后者交给 reconcile() 重新对账，二者都不应触发重提
-        active_states = [
-            state.value for state in _ACTIVE_STATES
-        ] + [AttemptState.NEEDS_RECONCILE.value]
-
         with _get_db_connection(self.db_path) as conn:
-            cursor = conn.execute("""
-                SELECT attempt_id, attempt_number, attempt_token, job_id, state,
-                       created_at, submitted_at, started_at, exited_at,
-                       exit_code, reason, resource_fingerprint, intent_key
-                FROM attempts
-                WHERE intent_key = ? AND state IN ({})
-                ORDER BY attempt_number DESC
-                LIMIT 1
-            """.format(",".join("?" * len(active_states))),
-                (intent_key, *active_states)
-            )
-
-            row = cursor.fetchone()
-            if row:
-                return self._row_to_attempt(row)
-
-        return None
+            return self._active_attempt(conn, intent_key)
 
     def create_attempt(
         self,
@@ -800,11 +724,11 @@ class SlurmJobManagerLedger:
         resource_fingerprint: str,
     ) -> tuple[Attempt, bool]:
         """
-        原子地"已有活跃 attempt 则返回它，否则创建新 attempt"
+        优先复用活跃或未决记录。无记录或最新尝试明确未提交时才新建。
 
         检查、分配 attempt_number、插入都在同一个 BEGIN IMMEDIATE 事务里，
         并发调用方只会有一个真正创建，其余拿到同一条记录。
-        返回 (attempt, created)；created=False 表示复用了已有活跃记录，
+        返回 (attempt, created)；created=False 表示返回了已有记录，
         调用方不得再次调用 sbatch。
 
         Args:
@@ -814,42 +738,28 @@ class SlurmJobManagerLedger:
         Returns:
             (Attempt, 是否新建)
         """
-        # NEEDS_RECONCILE 也视为"未决"：sbatch 结果不明时不得再次提交
-        active_states = [
-            state.value for state in _ACTIVE_STATES
-        ] + [AttemptState.NEEDS_RECONCILE.value]
-
-        attempt_id = str(uuid.uuid4())
-        attempt_token = str(uuid.uuid4())
-        created_at = datetime.now(timezone.utc)
-
         with _get_db_connection(self.db_path, immediate=True) as conn:
             # 立即获取写锁：后来者在此排队，之后看到的是已提交的最新状态
-            row = conn.execute("""
-                SELECT attempt_id, attempt_number, attempt_token, job_id, state,
-                       created_at, submitted_at, started_at, exited_at,
-                       exit_code, reason, resource_fingerprint, intent_key
-                FROM attempts
-                WHERE intent_key = ? AND state IN ({})
-                ORDER BY attempt_number DESC
-                LIMIT 1
-            """.format(",".join("?" * len(active_states))),
-                (intent_key, *active_states),
+            intent_exists = conn.execute(
+                "SELECT 1 FROM intents WHERE intent_key = ?", (intent_key,)
             ).fetchone()
+            if intent_exists is None:
+                raise ValueError(f"intent_key 未注册：{intent_key}；请先注册 intent")
+            active = self._active_attempt(conn, intent_key)
+            if active is not None:
+                return active, False
+            row = conn.execute(f"""
+                SELECT {_ATTEMPT_COLUMNS} FROM attempts
+                WHERE intent_key = ? ORDER BY attempt_number DESC LIMIT 1
+            """, (intent_key,)).fetchone()
+            latest = self._row_to_attempt(row) if row else None
+            if latest and latest.state not in _RETRY_WITHOUT_FORCE:
+                return latest, False
 
-            if row:
-                existing = self._row_to_attempt(row)
-                logger.info(
-                    f"已有活跃 attempt #{existing.attempt_number}"
-                    f"（状态={existing.state.value}），复用"
-                )
-                return existing, False
-
-            max_row = conn.execute(
-                "SELECT MAX(attempt_number) FROM attempts WHERE intent_key = ?",
-                (intent_key,),
-            ).fetchone()
-            attempt_number = (max_row[0] or 0) + 1
+            attempt_number = latest.attempt_number + 1 if latest else 1
+            attempt_id = str(uuid.uuid4())
+            attempt_token = str(uuid.uuid4())
+            created_at = datetime.now(timezone.utc)
 
             conn.execute("""
                 INSERT INTO attempts
@@ -991,12 +901,14 @@ class SlurmJobManagerLedger:
         # 原子地"已有活跃则返回，否则创建"（提交前已持久化 token）
         attempt, created = self.create_attempt_if_none_active(intent_key, resource_fp)
         if not created:
+            decision_error = self._decision_error(attempt)
             return SubmissionResult(
-                success=True,
+                success=decision_error is None,
                 attempt_id=str(attempt.attempt_id),
                 job_id=attempt.job_id,
                 state=attempt.state,
                 attempt_token=attempt.attempt_token,
+                error_message=decision_error,
             )
 
         # 验收口径按 attempt 记录（不参与 intent_key）
@@ -1489,6 +1401,10 @@ class SlurmJobManagerLedger:
             intent_key, resource_spec.fingerprint()
         )
         if not created:
+            error = self._decision_error(attempt)
+            if error:
+                logger.warning("submit_command：%s", error)
+                return None
             logger.info(
                 f"submit_command：intent {intent_key} 已有 attempt "
                 f"#{attempt.attempt_number}（{attempt.state.value}），"

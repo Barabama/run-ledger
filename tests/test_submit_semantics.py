@@ -30,6 +30,70 @@ def _intent() -> Intent:
 SPEC = ResourceSpec(cpu=1)
 
 
+@pytest.mark.parametrize("state, action", [
+    (None, "create"),
+    (AttemptState.REJECTED, "create"),
+    (AttemptState.NOT_SUBMITTED, "create"),
+    (AttemptState.QUEUED, "reuse"),
+    (AttemptState.RUNNING, "reuse"),
+    (AttemptState.SUCCEEDED, "reuse"),
+    (AttemptState.COMPLETED_UNVALIDATED, "validate"),
+    (AttemptState.SUBMISSION_PENDING, "reconcile"),
+    (AttemptState.SUBMISSION_UNKNOWN, "reconcile"),
+    (AttemptState.NEEDS_RECONCILE, "reconcile"),
+    (AttemptState.FAILED, "blocked"),
+    (AttemptState.CANCELLED, "blocked"),
+    (AttemptState.ARTIFACT_INVALID, "blocked"),
+    (AttemptState.TIMEOUT, "blocked"),
+    (AttemptState.NODE_FAIL, "blocked"),
+    (AttemptState.FINISHED_UNVERIFIED, "validate"),
+    (AttemptState.LOST, "resolve"),
+])
+def test_latest_attempt_after_restart(temp_db, fake_backend, state, action):
+    ledger = SlurmJobManagerLedger(temp_db, fake_backend)
+    intent = _intent()
+    key = ledger.register_intent(intent)
+    if state is not None:
+        previous = ledger.get_or_create_attempt(key, resource_spec=SPEC)
+        if state != AttemptState.SUBMISSION_PENDING:
+            ledger.update_attempt_state(
+                str(previous.attempt_id), state,
+                job_id=None if action in ("create", "reconcile") else "123",
+            )
+    before = ledger.get_attempt_history(key)
+    reopened = SlurmJobManagerLedger(temp_db, fake_backend)
+    result = reopened.submit(intent, ResourceSpec(cpu=4), "job.sh")
+    history = reopened.get_attempt_history(key)
+    created = action == "create"
+    assert fake_backend.sbatch_calls == int(created)
+    assert len(history) == len(before) + int(created)
+    assert history[:len(before)] == before
+    assert result.attempt_id == history[-1].attempt_id
+    assert result.attempt_token == history[-1].attempt_token
+    assert result.state == (AttemptState.QUEUED if created else state)
+    assert result.success is (action in ("create", "reuse") and state not in {
+        AttemptState.SUBMISSION_PENDING, AttemptState.SUBMISSION_UNKNOWN,
+        AttemptState.NEEDS_RECONCILE,
+    })
+    if result.success:
+        if state in (None, AttemptState.REJECTED, AttemptState.NOT_SUBMITTED):
+            assert result.job_id == history[-1].job_id and result.job_id
+    else:
+        assert (state.value in result.error_message) if state not in {
+            AttemptState.COMPLETED_UNVALIDATED, AttemptState.FINISHED_UNVERIFIED,
+        } else action in result.error_message
+        if action != "blocked":
+            assert action in result.error_message
+    if created:
+        assert history[-1].attempt_number == len(history)
+        if before:
+            assert result.attempt_token != before[0].attempt_token
+    expected_latest = history[-1]
+    assert reopened.get_or_create_attempt(key).attempt_id == expected_latest.attempt_id
+    assert reopened.create_attempt_if_none_active(key, "fp") == (expected_latest, False)
+    assert reopened.get_attempt_history(key) == history
+
+
 # S1a: Slurm 明确拒绝 -> REJECTED，之后允许新 attempt
 def test_s1_rejection_allows_new_attempt(temp_db):
     backend = FakeSlurmBackend(latency_sec=0.0, reject_all=True)
@@ -65,8 +129,11 @@ def test_s1_timeout_forbids_auto_resubmit(temp_db):
     assert backend.sbatch_calls == 1
 
     backend.timeout_all = False  # 后端恢复，但账本仍不得自动重提
+    ledger = SlurmJobManagerLedger(temp_db, backend)
     second = ledger.submit(_intent(), SPEC, "job.sh")
 
+    assert second.success is False
+    assert second.attempt_token == first.attempt_token
     assert second.attempt_id == first.attempt_id
     assert second.state == AttemptState.SUBMISSION_UNKNOWN
     assert backend.sbatch_calls == 1, "SUBMISSION_UNKNOWN 禁止自动重提"

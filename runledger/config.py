@@ -15,7 +15,7 @@ Run Ledger 集群配置管理
     host = "10.144.144.1"
     user = "mcmf429"
     identity_file = "~/.ssh/id_rsa_429"
-    ledger_path = "/nfs_hdd/2025/gaominliang/.runledger/ledger.db"
+    ledger_path = "/nfs_hdd/2025/gaominliang/.runledger/helper_ledger.json"
     helper_command = "python3 -m runledger.helper"
     timeout_sec = 30
     submit_timeout_sec = 180
@@ -25,7 +25,7 @@ Run Ledger 集群配置管理
     host = "10.144.144.11"
     user = "mcmf507"
     identity_file = "~/.ssh/id_rsa_b5070"
-    ledger_path = "/nfs_hdd/2025/gaominliang/.runledger/ledger.db"
+    ledger_path = "/nfs_hdd/2025/gaominliang/.runledger/helper_ledger.json"
     helper_command = "python3 -m runledger.helper"
     timeout_sec = 30
     submit_timeout_sec = 180
@@ -49,7 +49,7 @@ DEFAULT_CLUSTERS = {
         "host": "10.144.144.1",
         "user": "mcmf429",
         "identity_file": None,  # Use default key from ssh config
-        "ledger_path": "/nfs_hdd/2025/gaominliang/.runledger/ledger.db",
+        "ledger_path": "/nfs_hdd/2025/gaominliang/.runledger/helper_ledger.json",
         "helper_command": "PYTHONPATH=/nfs_hdd/2025/gaominliang/runledger-src python3 -m runledger.helper",
         "timeout_sec": 30,
         "submit_timeout_sec": 180,
@@ -59,7 +59,7 @@ DEFAULT_CLUSTERS = {
         "host": "10.144.144.11",
         "user": "mcmf507",
         "identity_file": None,  # Use default key from ssh config
-        "ledger_path": "/nfs_hdd/2025/gaominliang/.runledger/ledger.db",
+        "ledger_path": "/nfs_hdd/2025/gaominliang/.runledger/helper_ledger.json",
         "helper_command": "PYTHONPATH=/nfs_hdd/2025/gaominliang/runledger-src python3 -m runledger.helper",
         "timeout_sec": 30,
         "submit_timeout_sec": 180,
@@ -272,12 +272,15 @@ class Config:
             )
         return cls(clusters=clusters, default_cluster=None)
 
-    def get_cluster(self, name: Optional[str] = None) -> ClusterConfig:
+    def get_cluster(
+        self, name: Optional[str] = None, *, require_explicit: bool = False
+    ) -> ClusterConfig:
         """
         获取指定集群的配置。
 
         Args:
             name: 集群名称。None 时返回默认集群。
+            require_explicit: 无名称且无配置 default 时拒绝按字典顺序选择。
 
         Returns:
             ClusterConfig 实例。
@@ -289,11 +292,15 @@ class Config:
             name = self.default_cluster
 
         if name is None:
+            if require_explicit:
+                raise ConfigError("未明确指定集群，且配置未设置 default")
             if self.clusters:
                 name = next(iter(self.clusters))
             else:
                 raise ConfigError("无可用集群配置")
 
+        if not isinstance(name, str) or not name.strip() or name != name.strip():
+            raise ConfigError(f"集群名称无效: {name!r}")
         if name not in self.clusters:
             raise ConfigError(f"集群不存在: {name}")
 

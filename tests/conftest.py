@@ -18,6 +18,33 @@ from runledger.ledger import SlurmJobManagerLedger
 from runledger.models import Intent
 
 
+def pytest_addoption(parser):
+    parser.addoption("--canary", action="store_true", help="Enable approved cluster tests")
+    parser.addoption(
+        "--canary-target", action="append", default=[], metavar="PROFILE",
+        help="Confirm an approved cluster profile (repeat for multiple targets)",
+    )
+
+
+def _approved(config, marker):
+    targets = config.getoption("canary_target")
+    return config.getoption("canary") and bool(marker.args) and set(marker.args) <= set(targets)
+
+
+def pytest_collection_modifyitems(config, items):
+    for item in items:
+        marker = item.get_closest_marker("canary") or item.get_closest_marker("integration")
+        if marker and not _approved(config, marker):
+            item.add_marker(pytest.mark.skip(reason="requires --canary and confirmed --canary-target"))
+
+
+@pytest.fixture
+def approved_canary(request):
+    marker = request.node.get_closest_marker("canary")
+    if not marker or not _approved(request.config, marker):
+        pytest.skip("real cluster target not approved")
+
+
 def _close_ledger(ledger: SlurmJobManagerLedger) -> None:
     """尽力关闭账本持有的 SQLite 连接（Windows 上否则临时目录无法删除）。"""
     for attr in ("_conn", "conn", "connection"):

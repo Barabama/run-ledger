@@ -48,8 +48,8 @@ testpaths = ["tests"]
 pythonpath = ["."]
 addopts = "-q --strict-markers"
 markers = [
-    "integration: tests that need a real Slurm cluster (skipped by default)",
-    "canary: tests that submit real jobs (require explicit --canary flag)",
+    "integration(*targets): real cluster tests, disabled without explicit target confirmation",
+    "canary(*targets): real SSH or Slurm tests requiring --canary and --canary-target",
 ]
 filterwarnings = ["error::DeprecationWarning"]
 

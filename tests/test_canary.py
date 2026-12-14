@@ -1,10 +1,7 @@
 """Canary tests for E01-E06 cluster environment verification.
 
 These tests submit real jobs to 429pro and verify cluster behavior.
-They require explicit `--canary` flag to run because they submit real Slurm jobs.
-
-Running:
-    rtk bypass python -m pytest tests/test_canary.py --canary -v
+Execution requires --canary and explicit confirmation of every target profile.
 
 Tests:
 - test_e01_comment_persistence: E01 - comment persists in squeue (submits real job)
@@ -21,65 +18,27 @@ import uuid
 
 import pytest
 
-from runledger.backends.ssh import SSHBackend
+from runledger.cli import _build_backend
 from runledger.config import get_config
 
 
-# Canary marker - tests require explicit --canary flag
-# ------------------------------------------
+pytestmark = [pytest.mark.canary, pytest.mark.usefixtures("approved_canary")]
 
 
-def pytest_addoption(parser):
-    """Add --canary option to pytest."""
-    parser.addoption(
-        "--canary",
-        action="store_true",
-        default=False,
-        help="Run canary tests that submit real Slurm jobs",
-    )
-
-
-def pytest_configure(config):
-    """Register canary marker."""
-    config.addinivalue_line(
-        "markers", "canary: mark test as requiring real cluster access (--canary to run)"
-    )
-
-
-def pytest_collection_modifyitems(config, items):
-    """Skip canary tests unless --canary is provided."""
-    if config.getoption("--canary"):
-        return
-    skip_canary = pytest.mark.skip(reason="Need --canary to run canary tests")
-    for item in items:
-        if "canary" in item.keywords:
-            item.add_marker(skip_canary)
-
-
-@pytest.fixture(scope="module")
-def canary_ssh_backend():
+@pytest.fixture
+def canary_ssh_backend(approved_canary):
     """SSH backend connected to real 429pro cluster."""
     cfg = get_config().clusters["429pro"]
-    return SSHBackend(
-        host=cfg.host,
-        user=cfg.user,
-        ssh_key=cfg.identity_file,
-        helper_command=cfg.helper_command,
-        submit_timeout_sec=60,
-    )
+    return _build_backend(cfg)
 
 
 # E01: --comment persistence in squeue
 # -------------------------------------
 
 
-@pytest.mark.canary
+@pytest.mark.canary("429pro")
 def test_e01_comment_persistence(canary_ssh_backend):
-    """E01: Verify --comment survives in squeue output until MinJobAge.
-
-    This test verifies that the `rl:token` comment persists in squeue
-    long enough for reconciliation to work.
-    """
+    """E01: Verify --comment is visible on the first queue query."""
     token = uuid.uuid4()  # Use UUID directly, not str
     comment = f"rl:{token}"
 
@@ -117,6 +76,7 @@ def test_e01_comment_persistence(canary_ssh_backend):
 # --------------------------------
 
 
+@pytest.mark.canary("429pro")
 def test_e03_python_version_on_429pro():
     """E03: Check available Python 3 version on 429pro."""
     cfg = get_config().clusters["429pro"]
@@ -138,6 +98,7 @@ def test_e03_python_version_on_429pro():
 # -----------------------------------------
 
 
+@pytest.mark.canary("429pro", "429e")
 def test_e06_ssh_host_aliases():
     """E06: Verify SSH Host aliases for 429pro and 429e.
 
@@ -166,6 +127,7 @@ def test_e06_ssh_host_aliases():
 # E02: 429e NFS access
 # --------------------
 
+@pytest.mark.canary("B5070")
 def test_e02_429e_nfs_access():
     """E02: Check if 429e can access its local storage.
 
@@ -185,12 +147,9 @@ def test_e02_429e_nfs_access():
 # E04: GPU resource allocation
 # -----------------------------
 
+@pytest.mark.canary("429pro")
 def test_e04_gpu_allocation():
-    """E04: Check if GPU resources are available for allocation.
-
-    This test verifies the cluster has GPU GRES configured and
-    the account can allocate them.
-    """
+    """E04: Check advertised GPU GRES, not account allocation rights."""
     cfg_429pro = get_config().clusters["429pro"]
 
     # Query Slurm for GPU GRES

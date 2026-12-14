@@ -65,6 +65,7 @@ import contextlib
 import json
 import logging
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -167,20 +168,44 @@ def _release(fd: int) -> None:
         logger.debug("释放账本锁失败", exc_info=True)
 
 
-def _read_ledger(path: Path) -> Dict[str, Any]:
+def _present(path: Path) -> bool:
     try:
-        with open(path, "r", encoding="utf-8") as handle:
-            data = json.load(handle)
+        mode = path.lstat().st_mode
     except FileNotFoundError:
-        return {"version": 1, "attempts": {}}
-    except (OSError, ValueError):
-        logger.warning("账本 %s 无法读取，按空账本处理", path, exc_info=True)
-        return {"version": 1, "attempts": {}}
-    if not isinstance(data, dict):
-        return {"version": 1, "attempts": {}}
-    if not isinstance(data.get("attempts"), dict):
-        data["attempts"] = {}
-    data.setdefault("version", 1)
+        return False
+    if not stat.S_ISREG(mode):
+        raise ValueError(f"不是普通文件：{path}")
+    return True
+
+
+def _unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("JSON 存在重复字段")
+    return fields
+
+
+def _read_ledger(path: Path) -> Dict[str, Any]:
+    with open(path, "r", encoding="utf-8") as handle:
+        data = json.load(handle, object_pairs_hook=_unique_fields)
+    if not isinstance(data, dict) or not isinstance(data.get("attempts"), dict):
+        raise ValueError("无效的 attempts 结构")
+    if type(data.get("version")) is not int or data["version"] != 1:
+        raise ValueError("缺少或不支持的账本版本")
+    for token, record in data["attempts"].items():
+        if (str(uuid.UUID(token)) != token or not isinstance(record, dict)
+                or record.get("token") != token):
+            raise ValueError("无效的 token 认领")
+        attempt_id = record.get("attempt_id")
+        state = record.get("state")
+        job_id = record.get("job_id")
+        if not isinstance(attempt_id, str) or not attempt_id.strip():
+            raise ValueError("无效的 attempt_id")
+        if not isinstance(state, str) or state not in _CLAIMED_STATES | {"REJECTED"}:
+            raise ValueError("无效的认领状态")
+        if job_id is not None or state in ("QUEUED", "RUNNING"):
+            if not isinstance(job_id, str) or not job_id.isdigit():
+                raise ValueError("无效的 job_id")
     return data
 
 
@@ -200,6 +225,47 @@ def _write_ledger(path: Path, data: Dict[str, Any]) -> None:
         with contextlib.suppress(OSError):
             os.unlink(tmp_name)
         raise
+
+
+def _pending_path(path: Path, token: str) -> Path:
+    return path.with_name(f"{path.name}.{token}.pending")
+
+
+class _UnresolvedHistory(ValueError):
+    """Existing evidence of an in-flight submission cannot be reconciled."""
+
+
+@contextlib.contextmanager
+def _history(path: Path) -> Iterator[Tuple[Path, Dict[str, Any]]]:
+    """新旧入口按相同顺序加锁。旧库只供新入口查询，不迁移或追加。"""
+    with contextlib.ExitStack() as locks:
+        paths = (path,)
+        if path.name in ("helper_ledger.json", "ledger.db"):
+            paths = (path.with_name("ledger.db"), path.with_name("helper_ledger.json"))
+        for candidate in paths:
+            locks.enter_context(ledger_lock(candidate))
+        prefixes = tuple(candidate.name + "." for candidate in paths)
+        markers = [entry for entry in path.parent.iterdir()
+                   if entry.name.startswith(prefixes) and entry.name.endswith(".pending")]
+        try:
+            histories = [candidate for candidate in paths if _present(candidate)]
+            if len(histories) > 1:
+                raise ValueError("ledger.db 与 helper_ledger.json 同时存在，需核实历史归属")
+            target = histories[0] if histories else path
+            ledger = _read_ledger(target) if histories else {"version": 1, "attempts": {}}
+            for marker in markers:
+                if not marker.name.startswith(target.name + "."):
+                    raise ValueError("另一账本路径仍有未决标记")
+                token = marker.name[len(target.name) + 1:-len(".pending")]
+                attempt_id = marker.read_text(encoding="utf-8")
+                record = ledger["attempts"].get(token)
+                if record is None or record.get("attempt_id") != attempt_id:
+                    raise ValueError("未决标记与账本认领记录不符")
+        except (OSError, ValueError) as exc:
+            if markers:
+                raise _UnresolvedHistory(f"账本存在未决提交，请先对账：{exc}") from exc
+            raise ValueError(f"无法读取 {path}：{exc}") from exc
+        yield target, ledger
 
 
 @contextlib.contextmanager
@@ -446,16 +512,32 @@ def _action_submit(
     if script_path is not None and not isinstance(script_path, str):
         return _error("script_path 必须是字符串")
 
-    attempt_id = args.get("attempt_id") or attempt_id_for_token(token)
+    attempt_id = args.get("attempt_id", attempt_id_for_token(token))
+    if not isinstance(attempt_id, str) or not attempt_id.strip():
+        return _error("无效的 attempt_id", "rejected", state="REJECTED")
 
-    # ---- 认领：sbatch 之前先落盘，防重复提交 ----
-    with ledger_lock(ledger_path):
-        ledger = _read_ledger(ledger_path)
+    try:
+        replay = _claim(ledger_path, token, attempt_id)
+    except _UnresolvedHistory as exc:
+        return _error(str(exc), "unknown", attempt_id=attempt_id, state="SUBMISSION_UNKNOWN")
+    except (OSError, ValueError) as exc:
+        return _error(f"账本拒绝写入：{exc}", "rejected", state="REJECTED")
+    if replay is not None:
+        return replay
+    return _submit_claimed(ledger_path, token, attempt_id, script, script_path, timeout_sec)
+
+
+def _claim(ledger_path: Path, token: str, attempt_id: str) -> Optional[Dict[str, Any]]:
+    with _history(ledger_path) as (target, ledger):
         existing = ledger["attempts"].get(token)
         if existing is not None:
             logger.info("token %s 已认领（state=%s），不重复 sbatch",
                         token, existing.get("state"))
-            state = str(existing.get("state") or "SUBMISSION_UNKNOWN")
+            state = existing["state"]
+            if state in ("SUBMISSION_PENDING", "SUBMISSION_UNKNOWN"):
+                return _error("已有未决提交，请先对账", "unknown", duplicate=True,
+                              attempt_id=existing["attempt_id"], job_id=existing.get("job_id"),
+                              state="SUBMISSION_UNKNOWN")
             return _ok(
                 attempt_id=existing.get("attempt_id", attempt_id),
                 job_id=existing.get("job_id"),
@@ -473,6 +555,8 @@ def _action_submit(
                 },
             )
 
+        if target != ledger_path:
+            raise ValueError(f"已有 {target.name}，请先确认旧账本归属，禁止追加或另建")
         claim = {
             "attempt_id": attempt_id,
             "token": token,
@@ -483,7 +567,20 @@ def _action_submit(
             "updated_at": _utc_now_iso(),
         }
         ledger["attempts"][token] = claim
-        _write_ledger(ledger_path, ledger)  # 锁内 fsync：认领先于 sbatch
+        marker = _pending_path(target, token)
+        try:
+            marker.write_text(attempt_id, encoding="utf-8")
+            _write_ledger(target, ledger)
+        except (OSError, ValueError):
+            marker.unlink(missing_ok=True)
+            raise
+    return None
+
+
+def _submit_claimed(
+    ledger_path: Path, token: str, attempt_id: str, script: Optional[str],
+    script_path: Optional[str], timeout_sec: float,
+) -> Dict[str, Any]:
 
     # ---- 准备脚本 ----
     generated: Optional[Path] = None
@@ -568,19 +665,32 @@ def _finalise(
     error_kind: Optional[str] = None,
 ) -> Dict[str, Any]:
     """把最终状态写回账本并构造响应。"""
-    with ledger_lock(ledger_path):
-        ledger = _read_ledger(ledger_path)
-        record = ledger["attempts"].get(token) or {}
-        record["state"] = state
-        if job_id is not None:
-            record["job_id"] = job_id
-        if script_path is not None:
-            record["script_path"] = script_path
-        record.setdefault("token", token)
-        record.setdefault("attempt_id", attempt_id_for_token(token))
-        record["updated_at"] = _utc_now_iso()
-        ledger["attempts"][token] = record
-        _write_ledger(ledger_path, ledger)
+    try:
+        with _history(ledger_path) as (target, ledger):
+            marker = _pending_path(target, token)
+            try:
+                claim_id = marker.read_text(encoding="utf-8")
+            except OSError:
+                claim_id = None
+            record = ledger["attempts"].get(token)
+            if (record is None or record.get("attempt_id") != claim_id
+                    or record.get("state") != "SUBMISSION_PENDING"):
+                return _error("sbatch 已调用但账本最终写回失败；提交结果未知，禁止重试",
+                              "unknown", attempt_id=claim_id,
+                              job_id=job_id, state="SUBMISSION_UNKNOWN")
+            record["state"] = state
+            if job_id is not None:
+                record["job_id"] = job_id
+            if script_path is not None:
+                record["script_path"] = script_path
+            record["updated_at"] = _utc_now_iso()
+            _write_ledger(target, ledger)
+            with contextlib.suppress(OSError):
+                _pending_path(target, token).unlink()
+    except (OSError, ValueError) as exc:
+        return _error(f"sbatch 已调用但账本写回失败：{exc}；提交结果未知，禁止重试",
+                      "unknown", attempt_id=attempt_id_for_token(token),
+                      job_id=job_id, state="SUBMISSION_UNKNOWN")
 
     attempt_id = record["attempt_id"]
     if state in ("REJECTED", "SUBMISSION_UNKNOWN"):
@@ -609,8 +719,7 @@ def _action_state(
     if not attempt_id and not token:
         return _error("缺少 attempt_id 或 token")
 
-    with ledger_lock(ledger_path):
-        ledger = _read_ledger(ledger_path)
+    with _history(ledger_path) as (_target, ledger):
         record = None
         if attempt_id:
             record = _find_by_attempt_id(ledger["attempts"], attempt_id)

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -145,6 +146,72 @@ def test_different_resources_same_intent_reuse_attempt(ledger, make_intent, scri
     assert len(ledger.get_attempt_history(intent.intent_key())) == 1
 
 
+def test_concurrent_submit_calls_sbatch_once(temp_db, fake_backend, make_intent, script_path):
+    clients = [SlurmJobManagerLedger(temp_db, fake_backend) for _ in range(6)]
+    barrier = threading.Barrier(len(clients))
+    intent = make_intent()
+
+    def submit(client):
+        barrier.wait(timeout=10)
+        return client.submit(intent, ResourceSpec(), script_path)
+
+    with ThreadPoolExecutor(max_workers=len(clients)) as pool:
+        results = list(pool.map(submit, clients))
+    assert fake_backend.sbatch_calls == 1
+    attempt, = clients[0].get_attempt_history(intent.intent_key())
+    assert attempt.state == AttemptState.QUEUED
+    for result in results:
+        assert result.attempt_id == attempt.attempt_id
+        assert result.attempt_token == attempt.attempt_token
+        assert result.state in (AttemptState.SUBMISSION_PENDING, AttemptState.QUEUED)
+        assert result.success is (result.state == AttemptState.QUEUED)
+
+
+@pytest.mark.parametrize("state", [AttemptState.SUBMISSION_UNKNOWN, AttemptState.NEEDS_RECONCILE, AttemptState.RUNNING])
+def test_late_update_to_older_attempt_prevents_retry(ledger, make_intent, script_path, state):
+    intent = make_intent()
+    key = ledger.register_intent(intent)
+    first = ledger.get_or_create_attempt(key)
+    ledger.update_attempt_state(str(first.attempt_id), AttemptState.REJECTED)
+    second = ledger.get_or_create_attempt(key)
+    ledger.update_attempt_state(str(second.attempt_id), AttemptState.REJECTED)
+    ledger.update_attempt_state(str(first.attempt_id), state, job_id="123")
+    result = ledger.submit(intent, ResourceSpec(), script_path)
+    assert ledger.backend.sbatch_calls == 0
+    assert result.attempt_id == first.attempt_id
+    assert result.state == state
+    assert result.success is (state == AttemptState.RUNNING)
+    assert len(ledger.get_attempt_history(key)) == 2
+
+
+def test_latest_rejection_allows_retry_after_older_attempt(ledger, make_intent, script_path):
+    intent = make_intent()
+    key = ledger.register_intent(intent)
+    first = ledger.get_or_create_attempt(key)
+    ledger.update_attempt_state(str(first.attempt_id), AttemptState.REJECTED)
+    second = ledger.get_or_create_attempt(key)
+    ledger.update_attempt_state(str(second.attempt_id), AttemptState.REJECTED)
+    result = ledger.submit(intent, ResourceSpec(), script_path)
+    assert result.success and result.attempt_id != second.attempt_id
+    assert len(ledger.get_attempt_history(key)) == 3
+    assert ledger.backend.sbatch_calls == 1
+
+
+@pytest.mark.parametrize("state", [
+    AttemptState.SUBMISSION_PENDING, AttemptState.SUBMISSION_UNKNOWN,
+    AttemptState.NEEDS_RECONCILE, AttemptState.QUEUED, AttemptState.RUNNING,
+    AttemptState.SUCCEEDED,
+])
+def test_unsupported_force_is_explicit(ledger, make_intent, state):
+    key = ledger.register_intent(make_intent())
+    first = ledger.get_or_create_attempt(key)
+    ledger.update_attempt_state(str(first.attempt_id), state)
+    with pytest.raises(ValueError, match="force"):
+        ledger.get_or_create_attempt(key, force=True)
+    assert len(ledger.get_attempt_history(key)) == 1
+    assert ledger.backend.sbatch_calls == 0
+
+
 def test_concurrent_creates_yield_one_attempt(ledger, make_intent):
     """8 线程竞争创建 attempt：只有一个真正创建，其余复用。"""
     intent = make_intent()
@@ -278,7 +345,7 @@ def test_expected_artifacts_change_revalidation_without_resubmit(
     行为契约（D-AC 决策 / models.py intent_key v2）：
     1. expected_artifacts 不进入 intent_key：不同口径 → 相同 key。
     2. 活跃 attempt（QUEUED/RUNNING）期间再次 submit 返回原 attempt，不调 sbatch。
-    3. SUCCEEDED（终止态）后，submit 会新建 attempt（本测试不走此路径）。
+    3. 完成待验收或已成功时，修改验收口径不重新提交。
     4. record_artifacts(replace=True) 可以更新已有 attempt 的验收口径（→ UNCHECKED）。
     5. update_artifact_validation 可对更新后的 artifact 重新判定，全程不触发 sbatch。
     """
@@ -309,7 +376,14 @@ def test_expected_artifacts_change_revalidation_without_resubmit(
     assert [a["name"] for a in arts_after_active_resubmit] == ["out"]
 
     # ── 步骤 3: 模拟作业完成 ──
+    ledger.update_attempt_state(attempt_id, AttemptState.COMPLETED_UNVALIDATED)
+    pending = ledger.submit(revised_intent, ResourceSpec(), script_path)
+    assert not pending.success and "validate" in pending.error_message
+    assert pending.attempt_id == first.attempt_id
+    assert [item["name"] for item in ledger.get_artifacts(attempt_id)] == ["out"]
     ledger.update_attempt_state(attempt_id, AttemptState.SUCCEEDED)
+    reused = ledger.submit(revised_intent, ResourceSpec(), script_path)
+    assert reused.success and reused.attempt_id == first.attempt_id
     history = ledger.get_attempt_history(intent.intent_key())
     assert any(h.state == AttemptState.SUCCEEDED for h in history)
 

@@ -34,11 +34,20 @@ git clone <this-repo>
 cd run-ledger
 python -m venv .venv
 .venv/Scripts/activate        # Windows
-pip install -e ".[dev]"
-pytest
+pip install -e ".[dev,mcp]"
+python -m pytest
 ```
 
 For the MCP server, install the extra: `pip install -e ".[mcp]"`.
+
+The default suite is offline. With only `.[dev]` installed, run
+`python -m pytest --ignore=tests/test_mcp.py`. To inspect real cluster tests
+without executing them, use `python -m pytest --collect-only tests/test_canary.py`.
+These tests access SSH and may submit and cancel real jobs. Only after separate
+approval of the targets and resource budget, select the intended test by node ID
+and supply both `--canary` and `--canary-target NAME` for each marked target
+(`429pro`, `B5070`, or both `429pro` and `429e` for the alias check).
+Do not set these options globally. Unmarked targets are never enabled implicitly.
 
 ## Agent Installation Guide
 
@@ -124,7 +133,7 @@ A runnable version is in `examples/basic_submit.py`.
 | `runledger validate <attempt_id>` | read | Run artifact acceptance checks |
 | `runledger collect` | read | Collect finished job artifacts |
 | `runledger doctor` | read | Connectivity and helper self-check |
-| `runledger submit <spec.toml> [--yes] [--force]` | write | Submit a job (dry-run unless `--yes`) |
+| `runledger submit <spec.toml> [--yes]` | write | Preview the selected cluster and spec, or execute with `--yes` |
 | `runledger cancel <target>` | write | Cancel a job |
 | `runledger reconcile <target>` | write | Reconcile a `SUBMISSION_UNKNOWN` attempt by token |
 | `runledger resolve <attempt_id> --state <STATE>` | write | Manually resolve an ambiguous attempt |
@@ -134,6 +143,18 @@ A runnable version is in `examples/basic_submit.py`.
 v0.0.1 wires `status`, `doctor`, `submit`, `cancel`, `reconcile`, `watch`, and
 `config`. The remaining commands are declared in the CLI command registry but are
 not yet implemented.
+
+For `submit`, `cancel` and `reconcile`, specify `--cluster NAME` before or after
+the command, or set an explicit `default` in the configuration. Submission also
+accepts `[cluster].name` in TOML. Conflicting selections stop before SSH starts.
+The structured example is preview-only. Execution requires top-level `job_script`
+and `attempt_token` (UUID). Forced reruns are disabled in this development version.
+
+New profiles use `helper_ledger.json` for the remote helper. The local Python
+ledger uses SQLite (`ledger.db`). Back up existing files before changing paths.
+If the new path finds an old JSON `ledger.db`, it can replay recorded tokens but
+cannot append new ones there. Ambiguous or unreadable histories block submission.
+After an uncertain submission, retain the token and reconcile before retrying.
 
 ## MCP tools
 
@@ -196,7 +217,7 @@ JSON crosses the SSH boundary.
 
 Issues and pull requests are welcome. Before submitting:
 
-1. `pip install -e ".[dev]"` and run `pytest`.
+1. `pip install -e ".[dev,mcp]"` and run `python -m pytest` for the full offline suite.
 2. Keep the core stdlib-only; new runtime dependencies need a clear justification.
 3. Add tests for new behavior — the fake Slurm backend exists so tests run without a cluster.
 
