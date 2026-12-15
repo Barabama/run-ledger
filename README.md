@@ -23,7 +23,7 @@ Traceable Slurm job lifecycle management for Python scientific computing and AI 
 
 ## Current status
 
-**Phase 2 complete — v0.0.1.** The data model, SQLite-backed local ledger, in-memory Slurm simulator, CLI, and SSH backend are in place. The MCP server ships L0 (read-only) and L1 (preview) tools only. Write tooling and the cluster-side SQLite ledger are scheduled for v0.4.0.
+**v0.0.2 reliability fixes verified; pre-alpha.** The data model, SQLite-backed local ledger, in-memory Slurm simulator, CLI, and SSH backend are in place. The MCP server ships L0 (read-only) and L1 (preview) tools only. Write tooling and the cluster-side SQLite ledger are scheduled for v0.4.0. See the [v0.0.2 review, acceptance record and remaining recovery risks](docs/development/v0.0.2-todolist.md).
 
 ## Quick install
 
@@ -140,7 +140,7 @@ A runnable version is in `examples/basic_submit.py`.
 | `runledger config init\|check\|list` | config | Create, validate, or list cluster configs |
 | `runledger watch <job_id>... [--interval] [--timeout]` | watch | Poll jobs until a terminal state |
 
-v0.0.1 wires `status`, `doctor`, `submit`, `cancel`, `reconcile`, `watch`, and
+v0.0.2 wires `status`, `doctor`, `submit`, `cancel`, `reconcile`, `watch`, and
 `config`. The remaining commands are declared in the CLI command registry but are
 not yet implemented.
 

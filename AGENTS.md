@@ -4,13 +4,13 @@ RunLedger 是 Slurm 作业生命周期账本，不是工作流引擎。核心问
 
 ## 新会话先读
 
-1. [当前任务与交接记录：v0.0.2](docs/development/v0.0.2-todolist.md) 是执行状态的唯一维护点。先看最后一条交接、任务依赖和阻塞项；不要根据旧对话猜进度。
+1. [当前任务与交接记录：v0.0.2](docs/development/v0.0.2-todolist.md) 是执行状态的唯一维护点。先看最后一条交接、任务依赖和阻塞项；不要根据旧对话猜进度。v0.0.2 代码已做隔离的 429pro 作业验收，独立集群 helper 部署和作业结束后的账本终态同步尚未实现。
 2. [v0.0.1 评审](docs/reviews/v0.0.1-code-review.md) 固定在 `d3bb554`，保存离线复现、测试边界和 P0/P1/P2 编号，不代表问题已修复。
 3. [架构草案](docs/planning/17-architecture-refactoring.md) 与 [开发路线](docs/planning/18-development-roadmap.md) 是提案，不是授权。核对 [数据契约](docs/planning/05-core-data-model.md)、[未决事项](docs/planning/13-open-decisions.md) 与当前代码；冲突时明确记录，不静默改语义。
 
 ## 开工边界
 
-- 先运行 `git status -sb`、`git worktree list`、`git log -1 --oneline`。区分评审提交和最新文档提交；保留他人改动。阶段 A 只建立文档；下一轮用户授权开发后，从含文档的最新 `main` 开始 `dev/v0.0.2`，首项 RL-004。若已有分支或工作树，先核实，不重复创建。
+- 先运行 `git status -sb`、`git worktree list`、`git log -1 --oneline`。保留他人改动；若已有分支或工作树，先核实，不重复创建。
 - 不把任务清单视为创建分支、提交、推送、合并、发布或访问真实集群的授权。多 Agent 并行时分配互不冲突的写入范围，指定一人整合共享文件与任务状态。
 - 未经单独批准不连接实际集群、提交或取消作业、迁移现有账本。测试使用临时目录、FakeSlurm 和模拟传输；不要把真实用户配置、账本、脚本内容或凭据写入仓库。
 

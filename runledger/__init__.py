@@ -39,7 +39,7 @@ Run Ledger：面向 Python 科学计算生态的轻量、可追溯 Slurm 作业�
     result = ledger.submit(intent, resources)
 """
 
-__version__ = "0.0.1"
+__version__ = "0.0.2"
 __author__ = "gaominliang"
 
 # 核心数据模型
