@@ -4,7 +4,7 @@ RunLedger 是 Slurm 作业生命周期账本，不是工作流引擎。核心问
 
 ## 新会话先读
 
-1. [当前任务与交接记录：v0.0.2](docs/development/v0.0.2-todolist.md) 是执行状态的唯一维护点。先看最后一条交接、任务依赖和阻塞项；不要根据旧对话猜进度。v0.0.2 代码已做隔离的 429pro 作业验收，独立集群 helper 部署和作业结束后的账本终态同步尚未实现。
+1. [v0.0.2 验收与交接记录](docs/development/v0.0.2-todolist.md) 固定阶段状态、实测边界与残余风险；v0.0.2 已在 `main` 完成。启动新任务时按 [后续开发路线](docs/planning/18-development-roadmap.md) 核实依赖，不根据旧会话推断开发授权。独立集群 Helper 部署和作业结束后的账本终态同步尚未实现。
 2. [v0.0.1 评审](docs/reviews/v0.0.1-code-review.md) 固定在 `d3bb554`，保存离线复现、测试边界和 P0/P1/P2 编号，不代表问题已修复。
 3. [架构草案](docs/planning/17-architecture-refactoring.md) 与 [开发路线](docs/planning/18-development-roadmap.md) 是提案，不是授权。核对 [数据契约](docs/planning/05-core-data-model.md)、[未决事项](docs/planning/13-open-decisions.md) 与当前代码；冲突时明确记录，不静默改语义。
 
