@@ -89,6 +89,22 @@ def test_slurm_config_and_config_helpers_warn_0_2_x():
         assert get_gpu_config().gpu >= 1
 
 
+def test_package_version_matches_loaded_source_even_with_stale_metadata(monkeypatch):
+    """外部契约：源码版本号以加载的包代码为准，不因环境内残留旧安装 metadata 而谎报旧版本。"""
+    import importlib.metadata as md
+    import runledger
+
+    monkeypatch.setattr(md, "version", lambda name: "0.0.2" if name == "run-ledger" else "0")
+    import runledger.service as svc_mod
+    import runledger.cli as cli_mod
+    import runledger.mcp.server as mcp_mod
+
+    assert runledger.__version__ == "0.1.0"
+    assert svc_mod._package_version() == "0.1.0"
+    assert cli_mod._package_version() == "0.1.0"
+    assert mcp_mod._package_version() == "0.1.0" and mcp_mod.SERVER_VERSION == "0.1.0"
+
+
 def test_ledger_get_or_create_attempt_warns(ledger, intent):
     intent_key = ledger.register_intent(intent)
 

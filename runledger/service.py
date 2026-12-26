@@ -1422,8 +1422,5 @@ class RunService:
 
 
 def _package_version() -> str:
-    try:
-        from importlib.metadata import version
-        return version("run-ledger")
-    except Exception:
-        return "0.1.0"
+    from . import __version__
+    return __version__

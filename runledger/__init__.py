@@ -4,11 +4,7 @@
 推荐使用统一入口 :class:`runledger.RunService` 与 :class:`runledger.SubmissionPlan`。
 """
 
-try:
-    from importlib.metadata import version as _pkg_version
-    __version__ = _pkg_version("run-ledger")
-except Exception:
-    __version__ = "0.1.0"
+__version__ = "0.1.0"
 __author__ = "gaominliang"
 
 # 核心数据模型

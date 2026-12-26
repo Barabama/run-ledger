@@ -315,7 +315,7 @@ exit $_rl_rc
 ## 8. 打包、版本与入口一致性
 
 - 包名 `run-ledger`、导入包 `runledger`，`pyproject.toml` 版本统一为 `0.1.0`，`requires-python = ">=3.11"`，`dependencies = []`，extras：`dev = ["pytest>=7.0", "pytest-cov>=4.0"]`，`mcp = ["mcp>=2.3,<3"]`。
-- 代码中版本号统一通过 `importlib.metadata.version("run-ledger")` 获取，未安装时回退 `"0.1.0"`：`runledger/__init__.py` 的 `__version__`、`service._package_version()`、`cli._package_version()` 与 `mcp/server.py` 的 `SERVER_VERSION` 均遵循这一规则。
+- 代码中版本号以 `runledger/__init__.py` 的 `__version__`（`"0.1.0"`，与 `pyproject.toml` 同步）为单一权威来源：`service._package_version()`、`cli._package_version()` 与 `mcp/server.py` 的 `SERVER_VERSION` 均引用它。这样即使机器上存在旧版本的包安装元数据残留，刚拉取或覆盖部署的新源码也不会在 `--version`/`doctor` 中谎报旧版本号。
 - console scripts：`runledger = "runledger.cli:main"`、`runledger-helper = "runledger.helper:main"`、`runledger-mcp = "runledger.mcp.server:main"`。`python -m runledger.mcp` 由 `runledger/mcp/__main__.py` 调 `main()`；`runledger` 包根目录**没有** `__main__.py`，因此不要写 `python -m runledger` 作为 CLI 启动方式。
 
 ## 9. 兼容与废弃政策（0.1.x vs 0.2.x）

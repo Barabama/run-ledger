@@ -10,7 +10,7 @@
 
 ## 版本与发布状态
 
-- 包名：`run-ledger`；导入名：`runledger`；版本统一为 **`0.1.0`**（取自 `importlib.metadata.version("run-ledger")`，未安装时回退 `"0.1.0"`）。
+- 包名：`run-ledger`；导入名：`runledger`；版本统一为 **`0.1.0`**（包内 `runledger.__version__` 为单一权威来源，与 `pyproject.toml` 保持一致；`--version`、`doctor` 与 MCP `SERVER_VERSION` 均读取它，确保反映进程实际加载的代码版本，不受环境内旧安装元数据残留干扰）。
 - Python：**>= 3.11**（使用标准库 `tomllib`、`sqlite3` 等）。核心**零第三方依赖**；MCP 为可选 extra：`mcp>=2.3,<3`。
 - 本次 v0.1.0 整改**不发布 PyPI**，也**不自动执行真实集群 Canary 验证**。安装请直接从源码仓库或本地目录安装。
 
