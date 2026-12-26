@@ -357,7 +357,11 @@ class LocalBackend:
     # ------------------------------------------------------------------
 
     def sbatch(
-        self, script_path: str, attempt_token: Optional[str] = None
+        self,
+        script_path: str,
+        attempt_token: Optional[str] = None,
+        *,
+        export_vars: Optional[Dict[str, str]] = None,
     ) -> Optional[str]:
         """提交 Slurm 脚本。
 
@@ -388,6 +392,16 @@ class LocalBackend:
         cmd = ["sbatch", "--parsable"]
         if attempt_token:
             cmd.extend(["--comment", f"rl:{attempt_token}"])
+        if export_vars:
+            safe_exports = []
+            for k, v in export_vars.items():
+                if not str(k).replace("_", "a").isalnum() or str(k)[0].isdigit():
+                    raise ValueError(f"非法环境变量名: {k!r}")
+                vs = str(v)
+                if any(ch in vs for ch in (",", "\n", "\r", "\x00")):
+                    raise ValueError(f"环境变量 {k} 的值不能含逗号或换行")
+                safe_exports.append(f"{k}={vs}")
+            cmd.extend(["--export", ",".join(safe_exports)])
         if script_path.startswith("-"):
             # 以 "-" 开头的路径不能被当作 sbatch 选项；用 "--" 结束选项解析。
             cmd.append("--")

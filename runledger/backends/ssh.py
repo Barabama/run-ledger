@@ -175,6 +175,10 @@ def _job_record(data: Any) -> JobRecord:
         "comment",
         "last_updated",
         "attempt_id",
+        "name",
+        "partition",
+        "user",
+        "nodes",
     )
     fields = {key: data[key] for key in allowed if key in data}
     try:
@@ -227,6 +231,7 @@ class SSHBackend:
         helper_command: str = DEFAULT_HELPER_COMMAND,
         ledger_path: Optional[str] = None,
         ssh_config: Any = None,
+        strict_host_key: bool = False,
     ):
         config: Dict[str, Any] = {}
         alias: Optional[str] = None
@@ -274,6 +279,7 @@ class SSHBackend:
         # 使用 ssh 别名且未显式指定端口时，不要把 -p 22 传进去（会覆盖别名配置）
         self._port_explicit = port_explicit
         self.batch_mode = bool(resolved_batch)
+        self.strict_host_key = bool(strict_host_key)
         self.timeout_sec = int(timeout_sec)
         self.submit_timeout_sec = int(submit_timeout_sec)
         self.connect_timeout_sec = int(connect_timeout_sec)
@@ -296,7 +302,7 @@ class SSHBackend:
             "ssh",
             "-o", f"BatchMode={'yes' if self.batch_mode else 'no'}",
             "-o", f"ConnectTimeout={self.connect_timeout_sec}",
-            "-o", "StrictHostKeyChecking=accept-new",
+            "-o", "StrictHostKeyChecking=yes" if self.strict_host_key else "StrictHostKeyChecking=accept-new",
         ]
         if self._port_explicit:
             # 显式端口才传 -p；否则让 ssh 别名/ssh_config 决定
@@ -489,7 +495,8 @@ class SSHBackend:
         """
         token = _token_uuid(attempt_token)
         response = self._call_helper(
-            {"action": "reconcile", "token": str(token)}
+            {"action": "reconcile", "token": str(token)},
+            timeout=self.timeout_sec,
         )
         return _reconciliation_result(response)
 

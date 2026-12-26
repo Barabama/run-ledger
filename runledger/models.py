@@ -41,8 +41,11 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import posixpath
 import tomllib
 import uuid
+import warnings
+from collections import namedtuple
 from dataclasses import dataclass, field, fields
 from datetime import datetime, timezone
 from enum import Enum
@@ -310,6 +313,7 @@ class ResourceSpec:
         qos: Optional[str] = None,
         job_name: Optional[str] = None,
         gres: Optional[str] = None,
+        gpu_type: Optional[str] = None,
         **extra_kwargs: Any,
     ) -> None:
         """
@@ -320,7 +324,7 @@ class ResourceSpec:
             memory_gb: 内存（GiB）/ memory in GiB.  Stored as ``float`` so
                 TOML round-trips are exact.
             gpu_count: GPU 数量；未显式给出 ``gres`` 时生成
-                ``--gres=gpu:v100:{n}``。
+                ``--gres=gpu:{n}``（或指定 ``gpu_type`` 时为 ``gpu:<type>:<n>``）。
             time_limit_min: 时间限制（分钟）。
             partition: Slurm 分区名。
             nodelist: 指定节点（逗号分隔；``None`` 表示任意节点）。
@@ -329,6 +333,7 @@ class ResourceSpec:
             job_name: 作业名。
             gres: 自定义 GRES 字符串（如 ``gpu:v100:2``），优先于
                 ``gpu_count``。
+            gpu_type: 可选 GPU 型号（如 ``v100``、``a100``），不设默认型号。
             extra_kwargs: 其他 sbatch 参数，例如 ``constraint``、
                 ``mail_type``；``True`` 渲染为裸开关 ``--constraint``。
         """
@@ -342,6 +347,7 @@ class ResourceSpec:
         self.qos = qos
         self.job_name = job_name
         self.gres = gres
+        self.gpu_type = gpu_type
         # 不能与已声明字段重名（Python 已把同名参数绑定到形参上）
         self.extra_kwargs: Dict[str, Any] = dict(extra_kwargs)
 
@@ -368,6 +374,8 @@ class ResourceSpec:
             "job_name": self.job_name,
             "gres": self.gres,
         }
+        if self.gpu_type is not None:
+            data["gpu_type"] = self.gpu_type
         data.update(self.extra_kwargs)
         return data
 
@@ -406,6 +414,8 @@ class ResourceSpec:
             if value is None:
                 continue
             lines.append(f"{_toml_key(name)} = {_toml_value(value, name)}")
+        if self.gpu_type is not None:
+            lines.append(f"gpu_type = {_toml_value(self.gpu_type, 'gpu_type')}")
         for name in sorted(self.extra_kwargs):
             value = self.extra_kwargs[name]
             if value is None:
@@ -501,7 +511,8 @@ class ResourceSpec:
         if self.gres:
             flags.append(f"--gres={self.gres}")
         elif self.gpu_count > 0:
-            flags.append(f"--gres=gpu:v100:{self.gpu_count}")
+            gpu_label = f"gpu:{self.gpu_type}" if self.gpu_type else "gpu"
+            flags.append(f"--gres={gpu_label}:{self.gpu_count}")
 
         for key, value in self.extra_kwargs.items():
             flag = f"--{key.replace('_', '-')}"
@@ -637,6 +648,7 @@ class Intent:
         # （Windows 控制端的 WindowsPath 会把 /nfs_hdd/... 误判为相对路径）
         if not PurePosixPath(self.workdir).is_absolute():
             raise ValueError(f"workdir 必须是绝对路径：{self.workdir}")
+        self.workdir = posixpath.normpath(self.workdir)
 
         if self.input_manifest is None:
             self.input_manifest = {}
@@ -912,6 +924,10 @@ class JobRecord:
     comment: Optional[str] = None  # Slurm comment（通常包含 rl:<token>）
     last_updated: datetime = field(default_factory=_now_utc)
     attempt_id: Optional[str] = None  # 关联的 Attempt（若已知）
+    name: Optional[str] = None
+    partition: Optional[str] = None
+    user: Optional[str] = None
+    nodes: Optional[str] = None
 
     def __post_init__(self) -> None:
         """Normalise ids and timestamps; tolerate Slurm's ``N/A``."""
@@ -1011,7 +1027,7 @@ class ReconciliationResult:
 # ---------------------------------------------------------------------------
 
 
-class SlurmConfig(NamedTuple):
+class SlurmConfig(namedtuple("SlurmConfigBase", "cpu memory gpu time partition nodelist")):
     """
     兼容 ht-vasp 旧 API 的资源配置 / Legacy resource tuple.
 
@@ -1019,18 +1035,39 @@ class SlurmConfig(NamedTuple):
     :class:`ResourceSpec` uses GiB.  The conversion helpers bridge the two
     representations; keep the arithmetic exact (``memory_gb = memory / 1024``)
     because tests and downstream code assert it.
+
+    兼容说明：保留 NamedTuple 元组语义（解包、索引、``_replace``、``_asdict``），
+    自 v0.1.0 起发出 ``DeprecationWarning``，将在 0.2.x 废弃移除，请使用
+    :class:`ResourceSpec`。
     """
 
-    cpu: int = 1
-    memory: int = 2048  # MB
-    gpu: int = 0
-    time: int = 60  # 分钟
-    partition: str = "partCPU"
-    nodelist: Optional[str] = None
+    __slots__ = ()
+
+    def __new__(
+        cls,
+        cpu: int = 1,
+        memory: int = 2048,
+        gpu: int = 0,
+        time: int = 60,
+        partition: str = "partCPU",
+        nodelist: Optional[str] = None,
+        *,
+        _warn: bool = True,
+    ) -> "SlurmConfig":
+        if _warn:
+            warnings.warn(
+                "SlurmConfig 为兼容旧接口保留，将在 0.2.x 废弃移除；请改用 ResourceSpec（memory_gb 单位 GiB）",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+        return super().__new__(cls, cpu, memory, gpu, time, partition, nodelist)
+
+    def __reduce__(self):
+        return (SlurmConfig, tuple(self))
 
     @classmethod
     def from_resource_spec(cls, spec: ResourceSpec) -> "SlurmConfig":
-        """Build a legacy config from a :class:`ResourceSpec` (GiB -> MB)."""
+        """Build a legacy config from a :class:`ResourceSpec` (GiB -> MB, 带废弃警告)."""
         return cls(
             cpu=spec.cpu,
             memory=int(spec.memory_gb * 1024),
