@@ -125,6 +125,12 @@ class DigestStore:
     """
 
     def __init__(self, max_entries: "int | None" = None, clock: "Any" = None) -> None:
+        import warnings
+        warnings.warn(
+            "DigestStore（进程内内存审批存储）为旧接口，将在 0.2.x 废弃移除；"
+            "0.1.0 起审批凭据由 RunService 持久化在 SQLite approval_grants 表中。",
+            DeprecationWarning, stacklevel=2,
+        )
         if max_entries is not None and max_entries < 0:
             raise ValueError("max_entries must be >= 0 or None")
         self._store: Dict[str, DigestEntry] = {}

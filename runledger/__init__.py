@@ -1,45 +1,14 @@
-"""
-Run Ledger：面向 Python 科学计算生态的轻量、可追溯 Slurm 作业生命周期管理工具
+"""Run Ledger：面向 Python 科学计算生态的轻量、可追溯 Slurm 作业生命周期账本。
 
-设计理念：
-- 不耦合具体科学框架（ASE、pymatgen、VASP、QE 等）
-- 专注作业意图、提交、状态、恢复和产物验收
-- 支持 AI Agent 参与计算工作流
-- 轻量依赖（stdlib-only 核心）
-- 完整的幂等性和审计日志
-
-核心概念：
-- Intent: 计算意图（命令、工作目录、输入清单、预期产物）
-- Attempt: 一次提交尝试（带唯一 token 以支持对账和恢复）
-- ResourceSpec: Slurm 资源配置
-- SlurmJobManagerLedger: 分布式账本（SQLite on 429pro，Windows 通过 SSH 访问）
-
-用法：
-
-    from runledger import Intent, ResourceSpec, SlurmJobManagerLedger
-
-    intent = Intent(
-        command="pw.x < pwscf.in > pwscf.out 2>&1",
-        workdir="/nfs_hdd/2025/gaominliang/job123",
-        expected_artifacts=[...],
-    )
-
-    resources = ResourceSpec(
-        cpu=4,
-        memory_gb=16,
-        time_limit_min=120,
-        partition="partCPU",
-    )
-
-    ledger = SlurmJobManagerLedger.connect_ssh(
-        host="429pro",
-        user="gaominliang",
-    )
-
-    result = ledger.submit(intent, resources)
+核心仅用 Python 3.11+ 标准库，不耦合具体科学软件（VASP/QE/LAMMPS 等）。
+推荐使用统一入口 :class:`runledger.RunService` 与 :class:`runledger.SubmissionPlan`。
 """
 
-__version__ = "0.0.2"
+try:
+    from importlib.metadata import version as _pkg_version
+    __version__ = _pkg_version("run-ledger")
+except Exception:
+    __version__ = "0.1.0"
 __author__ = "gaominliang"
 
 # 核心数据模型
@@ -58,6 +27,8 @@ from .models import (
 
 # 后端实现
 from .backends import LocalBackend
+from .planning import SubmissionPlan
+from .service import RunService
 
 __all__ = [
     "ArtifactValidationState",
@@ -71,4 +42,6 @@ __all__ = [
     "ReconciliationResult",
     "SlurmConfig",
     "LocalBackend",
+    "SubmissionPlan",
+    "RunService",
 ]

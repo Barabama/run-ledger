@@ -31,6 +31,7 @@ import asyncio
 import inspect
 import json
 import logging
+import warnings
 from typing import TYPE_CHECKING, Any, Callable
 
 from ..service import McpServiceError, RunLedgerService
@@ -254,6 +255,12 @@ def register_read_tools(
         factory is called per tool invocation so per-cluster connection
         state stays in one place.
     """
+    warnings.warn(
+        "register_read_tools（旧版 L0 工具注册器）将在 0.2.x 废弃移除；"
+        "请使用 runledger.mcp.server.build_server（默认统一 6 工具）",
+        DeprecationWarning,
+        stacklevel=2,
+    )
 
     @server.tool(name="rl_list")
     async def _rl_list(cluster: str, limit: int = RL_LIST_DEFAULT_LIMIT) -> str:

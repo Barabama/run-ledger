@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import json
 import logging
+import warnings
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
 from ..service import McpServiceError, RunLedgerService
@@ -243,6 +244,12 @@ def register_preview_tools(
         factory is called per tool invocation so per-cluster connection
         state stays in one place.
     """
+    warnings.warn(
+        "register_preview_tools（旧版 L1 工具注册器，进程内 DigestStore）将在 0.2.x 废弃移除；"
+        "请使用 runledger.mcp.server.build_server 与持久化 approval_grants",
+        DeprecationWarning,
+        stacklevel=2,
+    )
 
     @server.tool(name="rl_preview_submit")
     async def _rl_preview_submit(

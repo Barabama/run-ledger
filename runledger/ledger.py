@@ -55,6 +55,32 @@ except ImportError:  # pragma: no cover - POSIX
 
 logger = logging.getLogger(__name__)
 
+_DEPRECATION_HINT = (
+    "该入口为兼容旧版保留，将在 0.2.x 废弃移除；"
+    "请改用 runledger.RunService / SubmissionPlan 或 CLI `runledger`。"
+)
+
+
+class _LazyLocalBackend:
+    """延迟实例化 LocalBackend 的代理（避免纯账本操作产生 PATH 探测副作用）。"""
+
+    def __init__(self) -> None:
+        self._impl: Optional[LocalBackend] = None
+
+    def _get(self) -> LocalBackend:
+        if self._impl is None:
+            self._impl = LocalBackend()
+        return self._impl
+
+    def __getattr__(self, name: str):
+        return getattr(self._get(), name)
+
+
+def _warn_deprecated(name: str) -> None:
+    import warnings
+
+    warnings.warn(f"{name} {_DEPRECATION_HINT}", DeprecationWarning, stacklevel=3)
+
 # 429pro 上 $HOME=/nfs_hdd/2025/gaominliang，因此默认路径即
 # /nfs_hdd/2025/gaominliang/.runledger/ledger.db（NFS 上）。
 DEFAULT_DB_PATH = Path.home() / ".runledger" / "ledger.db"
@@ -261,7 +287,9 @@ def _get_db_connection(db_path, lock_timeout: float = 30.0, immediate: bool = Fa
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("PRAGMA busy_timeout = %d" % int(lock_timeout * 1000))
         # 启用 WAL 模式提高并发性
-        conn.execute("PRAGMA journal_mode = WAL")
+        db_text = str(db_path)
+        is_network_like = db_text.startswith(("/nfs", "/mnt", "//", "\\\\")) or "journal_mode=delete" in os.environ.get("RUNLEDGER_SQLITE_OPTIONS", "")
+        conn.execute("PRAGMA journal_mode = DELETE" if is_network_like else "PRAGMA journal_mode = WAL")
         conn.execute("PRAGMA synchronous = NORMAL")
         try:
             if immediate:
@@ -286,7 +314,7 @@ class SlurmJobManagerLedger:
     """
 
     def __init__(self, db_path: str = None, backend: LocalBackend = None,
-                 legacy_ledger_path: str = None):
+                 legacy_ledger_path: str = None, auto_import_legacy: bool = False):
         """
         初始化账本
 
@@ -295,12 +323,15 @@ class SlurmJobManagerLedger:
                 ``~/.runledger/ledger.db``（429pro 上即
                 ``/nfs_hdd/2025/gaominliang/.runledger/ledger.db``）
             backend: Slurm 后端（默认创建 LocalBackend）
-            legacy_ledger_path: 旧 ht-vasp JSON Ledger 路径；None 时尝试默认位置
+            legacy_ledger_path: 显式指定要导入的旧 ht-vasp JSON Ledger 路径
+            auto_import_legacy: 是否扫描默认位置导入旧账本（默认 False；0.1.0 起不再隐式写库）
         """
         self.db_path = Path(db_path) if db_path is not None else DEFAULT_DB_PATH
-        self.backend = backend or LocalBackend()
+        # 不在账本构造时实例化 LocalBackend（避免纯 DB 读写触发 Slurm PATH 探测与告警）
+        self.backend = backend if backend is not None else _LazyLocalBackend()
         self._init_db()
-        self._load_legacy_ledger_if_present(legacy_ledger_path)
+        if legacy_ledger_path is not None or auto_import_legacy:
+            self._load_legacy_ledger_if_present(legacy_ledger_path)
 
     def _init_db(self):
         """初始化数据库架构"""
@@ -368,6 +399,42 @@ class SlurmJobManagerLedger:
             }
             if "attempt_id" not in existing_columns:
                 conn.execute("ALTER TABLE job_records ADD COLUMN attempt_id TEXT")
+
+            attempt_cols = {
+                row[1] for row in conn.execute("PRAGMA table_info(attempts)")
+            }
+            if "script_sha256" not in attempt_cols:
+                conn.execute("ALTER TABLE attempts ADD COLUMN script_sha256 TEXT")
+            if "script_text" not in attempt_cols:
+                conn.execute("ALTER TABLE attempts ADD COLUMN script_text TEXT")
+            if "slurm_state" not in attempt_cols:
+                conn.execute("ALTER TABLE attempts ADD COLUMN slurm_state TEXT")
+            if "source" not in attempt_cols:
+                conn.execute("ALTER TABLE attempts ADD COLUMN source TEXT")
+            conn.execute("""
+                CREATE INDEX IF NOT EXISTS idx_attempts_workdir_script
+                ON attempts(script_sha256)
+            """)
+
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS approval_grants (
+                    digest TEXT PRIMARY KEY,
+                    cluster TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    target_key TEXT NOT NULL,
+                    spec_json TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    expires_at REAL NOT NULL,
+                    consumed_at REAL,
+                    attempt_id TEXT,
+                    status TEXT NOT NULL DEFAULT 'PREVIEWED',
+                    last_error TEXT
+                )
+            """)
+            conn.execute("""
+                CREATE INDEX IF NOT EXISTS idx_approval_grants_expires
+                ON approval_grants(expires_at)
+            """)
 
             # 产物验收记录：每次 attempt 期望/实际产出的文件
             conn.execute("""
@@ -497,6 +564,7 @@ class SlurmJobManagerLedger:
         """
         if force:
             raise ValueError("force 重算策略尚未开放")
+        _warn_deprecated("get_or_create_attempt")
         if intent is not None:
             expected = intent.intent_key()
             if expected != intent_key:
@@ -510,7 +578,7 @@ class SlurmJobManagerLedger:
                 resource_spec.fingerprint() if resource_spec is not None else "unknown"
             )
 
-        attempt, _created = self.create_attempt_if_none_active(
+        attempt, _created = self._claim_internal(
             intent_key, resource_fingerprint
         )
         return attempt
@@ -653,6 +721,355 @@ class SlurmJobManagerLedger:
             for state, reason, recorded_at in rows
         ]
 
+    # ------------------------------------------------------------------
+    # 统一原子存储接口（供 RunService 使用；公开兼容方法委托至此）
+    # ------------------------------------------------------------------
+
+    def get_attempt(self, attempt_id: str) -> Optional[Attempt]:
+        with _get_db_connection(self.db_path) as conn:
+            row = conn.execute(
+                f"SELECT {_ATTEMPT_COLUMNS} FROM attempts WHERE attempt_id = ?",
+                (str(attempt_id),),
+            ).fetchone()
+        return self._row_to_attempt(row) if row else None
+
+    def get_attempt_script(self, attempt_id: str) -> Optional[str]:
+        with _get_db_connection(self.db_path) as conn:
+            row = conn.execute(
+                "SELECT script_text FROM attempts WHERE attempt_id = ?",
+                (str(attempt_id),),
+            ).fetchone()
+        return row[0] if row and row[0] is not None else None
+
+    def find_attempt_by_job_id(self, job_id: str) -> Optional[Attempt]:
+        with _get_db_connection(self.db_path) as conn:
+            row = conn.execute(
+                f"SELECT {_ATTEMPT_COLUMNS} FROM attempts WHERE job_id = ? "
+                "ORDER BY attempt_number DESC LIMIT 1",
+                (str(job_id),),
+            ).fetchone()
+        return self._row_to_attempt(row) if row else None
+
+    def list_attempts(self, limit: int = 50, state: Optional[AttemptState] = None) -> List[Attempt]:
+        limit = max(1, min(int(limit), 500))
+        with _get_db_connection(self.db_path) as conn:
+            if state is None:
+                rows = conn.execute(
+                    f"SELECT {_ATTEMPT_COLUMNS} FROM attempts "
+                    "ORDER BY created_at DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    f"SELECT {_ATTEMPT_COLUMNS} FROM attempts WHERE state = ? "
+                    "ORDER BY created_at DESC LIMIT ?",
+                    (state.value, limit),
+                ).fetchall()
+        return [self._row_to_attempt(row) for row in rows]
+
+    def get_intent_workdir(self, intent_key: str) -> Optional[str]:
+        with _get_db_connection(self.db_path) as conn:
+            row = conn.execute(
+                "SELECT workdir FROM intents WHERE intent_key = ?", (intent_key,)
+            ).fetchone()
+        return row[0] if row else None
+
+    def claim_with_approval(
+        self,
+        intent_key: str,
+        resource_fingerprint: str,
+        *,
+        script_text: Optional[str] = None,
+        script_sha256: Optional[str] = None,
+        approval_digest: Optional[str] = None,
+        expected_action: str = "submit",
+        expected_target_key: Optional[str] = None,
+    ) -> tuple[Optional[Attempt], bool, str, Optional[dict]]:
+        """在一个 ``BEGIN IMMEDIATE`` 事务内完成审批消费 + 幂等认领。
+
+        Returns:
+            ``(attempt, created, status_code, replay)``：
+            - ``created=True``：新认领了 attempt（状态为 ``SUBMISSION_PENDING``），
+              调用方必须在事务外执行调度器提交。
+            - ``status_code='reused'``：已有可复用 attempt（QUEUED/RUNNING/SUCCEEDED），
+              若这是本次消费的审批则把 digest 关联到该 attempt；不再调用 sbatch。
+            - ``status_code='blocked'``：被策略阻止（失败/取消/未决/需对账等），
+              不调用 sbatch；新审批尚未消费，修正原因后可在有效期内继续使用，
+              但 ``SUBMISSION_UNKNOWN`` 等对未决状态建议重新对账。
+            - ``status_code='replayed'``：审批 digest 已消费过且关联了具体 attempt，
+              直接返回该 attempt 的当前记录（不再次调用 sbatch）。
+            - ``status_code='approval_invalid'``：审批不存在、过期、参数或目标不符，
+              或并发消费后原事务失败；``replay`` 字典含 ``reason`` 说明。
+        """
+        import time as _time
+
+        now_epoch = _time.time()
+        now_iso = datetime.now(timezone.utc).isoformat()
+        sha = script_sha256
+        if sha is None and script_text is not None:
+            import hashlib
+            sha = hashlib.sha256(script_text.encode("utf-8")).hexdigest()
+
+        with _get_db_connection(self.db_path, immediate=True) as conn:
+            existing_intent = conn.execute(
+                "SELECT 1 FROM intents WHERE intent_key = ?", (intent_key,)
+            ).fetchone()
+            if existing_intent is None:
+                raise ValueError(f"intent_key 未注册：{intent_key}；请先注册 intent")
+
+            grant = None
+            if approval_digest is not None:
+                row = conn.execute(
+                    "SELECT digest, cluster, action, target_key, spec_json, expires_at, "
+                    "consumed_at, attempt_id, status FROM approval_grants WHERE digest = ?",
+                    (approval_digest,),
+                ).fetchone()
+                if row is None:
+                    return None, False, "approval_invalid", {"reason": "approval digest 不存在"}
+                (gd, gaction, gtarget, gspec, gexpires, gconsumed, gattempt, _gstatus) = (
+                    row[0], row[2], row[3], row[4], row[5], row[6], row[7], row[8],
+                )
+                if gaction != expected_action:
+                    return None, False, "approval_invalid", {"reason": "approval digest 的用途不匹配"}
+                if gconsumed is not None or gattempt is not None:
+                    if gattempt:
+                        arow = conn.execute(
+                            f"SELECT {_ATTEMPT_COLUMNS} FROM attempts WHERE attempt_id = ?",
+                            (gattempt,),
+                        ).fetchone()
+                        if arow is not None:
+                            attempt = self._row_to_attempt(arow)
+                            return attempt, False, "replayed", {
+                                "reason": "approval digest 已关联到该 attempt，未重复调用调度器"
+                            }
+                    return None, False, "approval_invalid", {
+                        "reason": "approval digest 已被消费但未找到关联的 attempt"
+                    }
+                if gexpires <= now_epoch:
+                    return None, False, "approval_invalid", {"reason": "approval digest 已过期"}
+                if expected_target_key is not None and gtarget != expected_target_key:
+                    return None, False, "approval_invalid", {
+                        "reason": "approval digest 绑定的目标与当前配置不一致"
+                    }
+                grant = (gd, gtarget, json.loads(gspec))
+
+            # 在活跃/未决查找时排除刚提交的 REJECTED 旧记录遮蔽较新未决记录的问题：
+            # 先看所有未决/活跃 attempt，再看最新 attempt 的状态（与 v0.0.2 决策一致）。
+            active = self._active_attempt(conn, intent_key)
+            if active is not None:
+                # 若同一次审批已经为本 intent 消费过（极少见），直接复用；
+                # 对新审批：活跃/未决 attempt 不能再次提交。活跃可复用（QUEUED/RUNNING）复用，
+                # 未决（SUBMISSION_UNKNOWN 等）返回 blocked。
+                if active.state in _REUSABLE_STATES:
+                    if approval_digest is not None:
+                        conn.execute(
+                            "UPDATE approval_grants SET consumed_at = ?, attempt_id = ?, status = 'REUSED' "
+                            "WHERE digest = ? AND consumed_at IS NULL",
+                            (now_epoch, str(active.attempt_id), approval_digest),
+                        )
+                    return active, False, "reused", None
+                return active, False, "blocked", {
+                    "reason": self._decision_error(active) or f"attempt 状态 {active.state.value} 未决"
+                }
+
+            latest_row = conn.execute(
+                f"SELECT {_ATTEMPT_COLUMNS} FROM attempts WHERE intent_key = ? "
+                "ORDER BY attempt_number DESC LIMIT 1",
+                (intent_key,),
+            ).fetchone()
+            latest = self._row_to_attempt(latest_row) if latest_row else None
+            if latest is not None and latest.state not in _RETRY_WITHOUT_FORCE:
+                err = self._decision_error(latest)
+                if latest.state in _REUSABLE_STATES:
+                    if approval_digest is not None:
+                        conn.execute(
+                            "UPDATE approval_grants SET consumed_at = ?, attempt_id = ?, status = 'REUSED' "
+                            "WHERE digest = ? AND consumed_at IS NULL",
+                            (now_epoch, str(latest.attempt_id), approval_digest),
+                        )
+                    return latest, False, "reused", None
+                return latest, False, "blocked", {
+                    "reason": err or f"attempt 状态 {latest.state.value} 阻止重提"
+                }
+
+            attempt_number = latest.attempt_number + 1 if latest else 1
+            attempt_id = str(uuid.uuid4())
+            attempt_token = str(uuid.uuid4())
+            conn.execute(
+                """
+                INSERT INTO attempts
+                (attempt_id, attempt_number, attempt_token, intent_key, state,
+                 created_at, resource_fingerprint, script_sha256, script_text)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    attempt_id, attempt_number, attempt_token, intent_key,
+                    AttemptState.SUBMISSION_PENDING.value, now_iso, resource_fingerprint,
+                    sha, script_text,
+                ),
+            )
+            conn.execute(
+                "INSERT INTO attempt_states (attempt_id, state, reason, recorded_at) VALUES (?, ?, ?, ?)",
+                (attempt_id, AttemptState.SUBMISSION_PENDING.value, "attempt claimed", now_iso),
+            )
+            if approval_digest is not None:
+                cursor = conn.execute(
+                    "UPDATE approval_grants SET consumed_at = ?, attempt_id = ?, status = 'CONSUMED' "
+                    "WHERE digest = ? AND consumed_at IS NULL",
+                    (now_epoch, attempt_id, approval_digest),
+                )
+                if cursor.rowcount != 1:
+                    raise RuntimeError("并发消费审批凭据冲突，已回滚认领")
+
+            attempt = Attempt(
+                attempt_id=uuid.UUID(attempt_id),
+                attempt_number=attempt_number,
+                attempt_token=uuid.UUID(attempt_token),
+                intent_key=intent_key,
+                state=AttemptState.SUBMISSION_PENDING,
+                resource_fingerprint=resource_fingerprint,
+            )
+            return attempt, True, "created", None
+
+    def store_approval_grant(
+        self,
+        *,
+        digest: str,
+        cluster: str,
+        action: str,
+        target_key: str,
+        spec: dict,
+        ttl_sec: float,
+    ) -> dict:
+        import time as _time
+
+        now_epoch = _time.time()
+        created_iso = datetime.now(timezone.utc).isoformat()
+        with _get_db_connection(self.db_path, immediate=True) as conn:
+            conn.execute(
+                "DELETE FROM approval_grants WHERE expires_at < ? AND attempt_id IS NULL",
+                (now_epoch,),
+            )
+            conn.execute(
+                """
+                INSERT INTO approval_grants
+                (digest, cluster, action, target_key, spec_json, created_at, expires_at, status)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'PREVIEWED')
+                """,
+                (
+                    digest, cluster, action, target_key,
+                    json.dumps(spec, sort_keys=True, separators=(",", ":"), ensure_ascii=False),
+                    now_epoch, now_epoch + float(ttl_sec),
+                ),
+            )
+        return {
+            "digest": digest,
+            "cluster": cluster,
+            "action": action,
+            "created_at": created_iso,
+            "expires_at_epoch": now_epoch + float(ttl_sec),
+            "expires_in_sec": float(ttl_sec),
+        }
+
+    def get_approval_grant(self, digest: str) -> Optional[dict]:
+        with _get_db_connection(self.db_path) as conn:
+            row = conn.execute(
+                "SELECT digest, cluster, action, target_key, spec_json, created_at, "
+                "expires_at, consumed_at, attempt_id, status, last_error "
+                "FROM approval_grants WHERE digest = ?",
+                (digest,),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "digest": row[0], "cluster": row[1], "action": row[2], "target_key": row[3],
+            "spec": json.loads(row[4]), "created_at_epoch": row[5], "expires_at_epoch": row[6],
+            "consumed_at_epoch": row[7], "attempt_id": row[8], "status": row[9], "last_error": row[10],
+        }
+
+    def note_approval_outcome(self, digest: str, status: str, error: Optional[str] = None) -> None:
+        with _get_db_connection(self.db_path, immediate=True) as conn:
+            conn.execute(
+                "UPDATE approval_grants SET status = ?, last_error = ? WHERE digest = ?",
+                (status, error, digest),
+            )
+
+    def update_observation(
+        self,
+        attempt_id: str,
+        new_state: AttemptState,
+        *,
+        reason: Optional[str] = None,
+        job_id: Optional[str] = None,
+        exit_code: Optional[int] = None,
+        slurm_state: Optional[str] = None,
+        source: str = "observe",
+    ) -> AttemptState:
+        """在单个事务内按单调证据规则更新观测状态，返回实际写入后的状态。
+
+        防止并发的迟到对账把已确认的 ``job_id`` 清空、把已确认的终态倒退成
+        未决/排队状态，或把已写入的 job_id 替换成冲突的 id（冲突时进入
+        ``NEEDS_RECONCILE`` 并保留原 job_id）。
+        """
+        new_state = _coerce_state(new_state)
+        now = _utc_now_iso()
+        with _get_db_connection(self.db_path, immediate=True) as conn:
+            row = conn.execute(
+                f"SELECT {_ATTEMPT_COLUMNS} FROM attempts WHERE attempt_id = ?",
+                (str(attempt_id),),
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"attempt 不存在: {attempt_id}")
+            current = self._row_to_attempt(row)
+
+            if job_id is not None and current.job_id is not None and current.job_id != str(job_id):
+                conn.execute(
+                    "UPDATE attempts SET state = ?, reason = ?, slurm_state = COALESCE(?, slurm_state) WHERE attempt_id = ?",
+                    (AttemptState.NEEDS_RECONCILE.value, f"job_id 冲突: 账本={current.job_id}, 观测={job_id}", slurm_state, str(attempt_id)),
+                )
+                conn.execute(
+                    "INSERT INTO attempt_states (attempt_id, state, reason, recorded_at) VALUES (?, ?, ?, ?)",
+                    (str(attempt_id), AttemptState.NEEDS_RECONCILE.value, f"job_id 冲突 (source={source})", now),
+                )
+                return AttemptState.NEEDS_RECONCILE
+
+            terminal_current = current.state in _TERMINAL_STATES
+            if terminal_current:
+                # 终态不被非终态观测覆盖；终态之间允许用更强的完成证据更新
+                # （例如 FINISHED_UNVERIFIED -> 经产物验收 SUCCEEDED 由 validate 流程处理，
+                # 这里仅允许同证据级别的刷新）。
+                if new_state not in _TERMINAL_STATES:
+                    return current.state
+
+            effective_job_id = str(job_id) if job_id is not None else current.job_id
+            effective_exit = exit_code if exit_code is not None else current.exit_code
+            updates: Dict[str, Any] = {
+                "state": new_state.value,
+                "job_id": effective_job_id,
+                "slurm_state": slurm_state,
+                "source": source,
+            }
+            if reason is not None:
+                updates["reason"] = str(reason)
+            if effective_exit is not None:
+                updates["exit_code"] = int(effective_exit)
+            if new_state == AttemptState.RUNNING and current.started_at is None:
+                updates["started_at"] = now
+            if new_state in _TERMINAL_STATES and current.exited_at is None:
+                updates["exited_at"] = now
+            if effective_job_id is not None and current.submitted_at is None:
+                updates["submitted_at"] = now
+
+            set_clause = ", ".join(f"{k} = ?" for k in updates)
+            values = list(updates.values()) + [str(attempt_id)]
+            conn.execute(f"UPDATE attempts SET {set_clause} WHERE attempt_id = ?", values)
+            if new_state != current.state or reason is not None:
+                conn.execute(
+                    "INSERT INTO attempt_states (attempt_id, state, reason, recorded_at) VALUES (?, ?, ?, ?)",
+                    (str(attempt_id), new_state.value, reason or f"observed ({source})", now),
+                )
+            return new_state
+
     def close_attempt(
         self,
         attempt_id: str,
@@ -713,7 +1130,8 @@ class SlurmJobManagerLedger:
         Returns:
             新建的 Attempt
         """
-        attempt, _created = self.create_attempt_if_none_active(
+        _warn_deprecated("create_attempt")
+        attempt, _created = self._claim_internal(
             intent_key, resource_fingerprint
         )
         return attempt
@@ -738,6 +1156,17 @@ class SlurmJobManagerLedger:
         Returns:
             (Attempt, 是否新建)
         """
+        _warn_deprecated("create_attempt_if_none_active")
+        return self._claim_internal(intent_key, resource_fingerprint)
+
+    def _claim_internal(
+        self,
+        intent_key: str,
+        resource_fingerprint: str,
+        *,
+        script_text: Optional[str] = None,
+        script_sha256: Optional[str] = None,
+    ) -> tuple[Attempt, bool]:
         with _get_db_connection(self.db_path, immediate=True) as conn:
             # 立即获取写锁：后来者在此排队，之后看到的是已提交的最新状态
             intent_exists = conn.execute(
@@ -764,8 +1193,8 @@ class SlurmJobManagerLedger:
             conn.execute("""
                 INSERT INTO attempts
                 (attempt_id, attempt_number, attempt_token, intent_key, state,
-                 created_at, resource_fingerprint)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                 created_at, resource_fingerprint, script_sha256, script_text)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 attempt_id,
                 attempt_number,
@@ -774,6 +1203,8 @@ class SlurmJobManagerLedger:
                 AttemptState.SUBMISSION_PENDING.value,
                 created_at.isoformat(),
                 resource_fingerprint,
+                script_sha256,
+                script_text,
             ))
             conn.execute("""
                 INSERT INTO attempt_states (attempt_id, state, reason, recorded_at)
@@ -895,11 +1326,29 @@ class SlurmJobManagerLedger:
         Returns:
             SubmissionResult（包含 job_id、attempt_id、state）
         """
+        _warn_deprecated("submit")
+        script_text: Optional[str] = None
+        script_sha: Optional[str] = None
+        if isinstance(script_path, str) and script_path.strip().startswith("#!"):
+            script_text = script_path
+            import hashlib
+            script_sha = hashlib.sha256(script_text.encode("utf-8")).hexdigest()
+        else:
+            try:
+                raw_script = Path(script_path).read_text(encoding="utf-8")
+                script_text = raw_script
+                import hashlib
+                script_sha = hashlib.sha256(raw_script.encode("utf-8")).hexdigest()
+            except (OSError, UnicodeError, ValueError):
+                pass
+
         intent_key = self.register_intent(intent)
         resource_fp = resource_spec.fingerprint()
 
         # 原子地"已有活跃则返回，否则创建"（提交前已持久化 token）
-        attempt, created = self.create_attempt_if_none_active(intent_key, resource_fp)
+        attempt, created = self._claim_internal(
+            intent_key, resource_fp, script_text=script_text, script_sha256=script_sha
+        )
         if not created:
             decision_error = self._decision_error(attempt)
             return SubmissionResult(
@@ -917,9 +1366,19 @@ class SlurmJobManagerLedger:
                 str(attempt.attempt_id), intent.expected_artifacts, replace=True
             )
 
-        # 调用后端 sbatch
+        # 调用后端 sbatch（保持兼容入口原契约；脚本内容已随 attempt 落盘）
         try:
-            job_id = self.backend.sbatch(script_path, str(attempt.attempt_token))
+            can_read_local = script_text is not None and not str(script_path).startswith(("/remote/", "/nfs"))
+            if can_read_local and type(self.backend).__name__ == "SSHBackend":
+                result = self.backend.submit(script_text, str(attempt.attempt_token))
+                if result.success:
+                    job_id = result.job_id
+                elif result.state == AttemptState.REJECTED:
+                    raise SbatchRejected(result.error_message or "sbatch rejected")
+                else:
+                    raise SbatchOutcomeUnknown(result.error_message or "submission outcome unknown")
+            else:
+                job_id = self.backend.sbatch(script_path, str(attempt.attempt_token))
         except SbatchRejected as e:
             # Slurm 明确拒绝，作业没有入队
             self.update_attempt_state(
@@ -1046,6 +1505,29 @@ class SlurmJobManagerLedger:
             )
 
             if result.matched == 0:
+                receipt = self._read_exit_receipt(active)
+                if receipt is not None:
+                    receipt_job_id = receipt["slurm_job_id"]
+                    if active.job_id is not None and active.job_id != receipt_job_id:
+                        self.update_attempt_state(
+                            str(active.attempt_id), AttemptState.NEEDS_RECONCILE,
+                            reason="Exit receipt job_id conflicts with ledger",
+                        )
+                        return ReconciliationResult(
+                            matched=0, job_id=None,
+                            new_state=AttemptState.NEEDS_RECONCILE,
+                            message="Exit receipt conflicts with ledger job_id",
+                        )
+                    self.update_attempt_state(
+                        str(active.attempt_id), AttemptState.FINISHED_UNVERIFIED,
+                        reason="Recovered from validated exit receipt",
+                        job_id=receipt_job_id, exit_code=receipt["exit_code"],
+                    )
+                    return ReconciliationResult(
+                        matched=0, job_id=receipt_job_id, job_ids=[receipt_job_id],
+                        new_state=AttemptState.FINISHED_UNVERIFIED,
+                        message="Recovered from exit receipt; artifact validation required",
+                    )
                 self.update_attempt_state(
                     str(active.attempt_id),
                     AttemptState.SUBMISSION_UNKNOWN,
@@ -1064,6 +1546,26 @@ class SlurmJobManagerLedger:
                 )
 
             return result
+
+    def _read_exit_receipt(self, attempt: Attempt) -> Optional[Dict[str, Any]]:
+        """读取远端本地文件系统中已落盘的退出回执（仅在本账本与 workdir 同机可读时有效）。"""
+        workdir = self.get_intent_workdir(attempt.intent_key)
+        if not isinstance(workdir, str) or not workdir.strip():
+            return None
+        path = Path(workdir) / ".runledger" / str(attempt.attempt_id) / "receipt.exited.json"
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        job_id = data.get("slurm_job_id")
+        exit_code = data.get("exit_code")
+        if (data.get("event_type") != "exited"
+                or not isinstance(job_id, str) or not job_id.isdigit()
+                or isinstance(exit_code, bool) or not isinstance(exit_code, int)):
+            return None
+        return {"slurm_job_id": job_id, "exit_code": exit_code}
 
     def _row_to_attempt(self, row: tuple) -> Attempt:
         """将数据库行转换为 Attempt 对象"""
@@ -1327,6 +1829,7 @@ class SlurmJobManagerLedger:
             job_id 字符串；Slurm 明确拒绝或结果未知时返回 None
             （对应 attempt 分别记为 rejected / submission_unknown）
         """
+        _warn_deprecated("submit_command")
         resource_spec = self._resource_spec_from_config(config)
         cmd_string = str(command).strip()
         if not cmd_string:
@@ -1397,8 +1900,11 @@ class SlurmJobManagerLedger:
         intent_key = self.register_intent(intent)
 
         # 先落盘 attempt（token 已提交），再生成脚本、再 sbatch
-        attempt, created = self.create_attempt_if_none_active(
-            intent_key, resource_spec.fingerprint()
+        import hashlib
+        attempt, created = self._claim_internal(
+            intent_key, resource_spec.fingerprint(),
+            script_text=script_text,
+            script_sha256=hashlib.sha256(script_text.encode("utf-8")).hexdigest(),
         )
         if not created:
             error = self._decision_error(attempt)
@@ -1488,6 +1994,7 @@ class SlurmJobManagerLedger:
                 time=_config_value(config, "time", default=60),
                 partition=str(_config_value(config, "partition", default="partCPU")),
                 nodelist=_config_value(config, "nodelist", default=None),
+                _warn=False,
             ).to_resource_spec()
 
         # 旧项目命名
@@ -1560,6 +2067,7 @@ def _config_value(config: Any, *names: str, default: Any = None) -> Any:
 
 def get_cpu_config(**overrides: Any) -> SlurmConfig:
     """返回默认 CPU 分区配置（旧 API ``get_cpu_config`` 的对应实现）。"""
+    _warn_deprecated("get_cpu_config")
     defaults: Dict[str, Any] = {
         "cpu": 4,
         "memory": 4096,
@@ -1569,11 +2077,13 @@ def get_cpu_config(**overrides: Any) -> SlurmConfig:
         "nodelist": None,
     }
     defaults.update(overrides)
+    defaults["_warn"] = False
     return SlurmConfig(**defaults)
 
 
 def get_gpu_config(**overrides: Any) -> SlurmConfig:
     """返回默认 GPU 分区配置。"""
+    _warn_deprecated("get_gpu_config")
     defaults: Dict[str, Any] = {
         "cpu": 4,
         "memory": 16384,
@@ -1583,6 +2093,7 @@ def get_gpu_config(**overrides: Any) -> SlurmConfig:
         "nodelist": None,
     }
     defaults.update(overrides)
+    defaults["_warn"] = False
     return SlurmConfig(**defaults)
 
 

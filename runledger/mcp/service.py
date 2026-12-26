@@ -265,6 +265,12 @@ class RunLedgerService:
         config: ClusterConfig,
         backend: Optional[SSHBackend] = None,
     ) -> None:
+        import warnings
+        warnings.warn(
+            "runledger.mcp.service.RunLedgerService 为旧版 MCP 薄封装，将在 0.2.x 废弃移除；"
+            "请使用 runledger.service.RunService（SDK/CLI/MCP 共用）。",
+            DeprecationWarning, stacklevel=2,
+        )
         if not isinstance(cluster_name, str) or not cluster_name.strip():
             raise ValueError("cluster_name 不能为空")
         if config is None and backend is None:

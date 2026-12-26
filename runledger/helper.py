@@ -89,8 +89,23 @@ except ImportError:  # pragma: no cover - POSIX
 
 _ATTEMPT_ID_NAMESPACE = uuid.NAMESPACE_URL
 
-_SQUEUE_FORMAT = "%i|%T|%k|%V|%S|%e|%r"
+# %P/%j 放在 comment（%k）之前，避免 comment 含 '|' 时冲错位。
+_SQUEUE_FORMAT = "%i|%T|%P|%j|%u|%k|%V|%S|%e|%r"
 _SQUEUE_FIELDS = (
+    "job_id",
+    "slurm_state",
+    "partition",
+    "name",
+    "user",
+    "comment",
+    "submit_time",
+    "start_time",
+    "end_time",
+    "reason",
+)
+
+# 同时兼容旧 helper 的 7 列格式（外部脚本/旧测试桩）
+_LEGACY_SQUEUE_FIELDS = (
     "job_id",
     "slurm_state",
     "comment",
@@ -201,7 +216,11 @@ def _read_ledger(path: Path) -> Dict[str, Any]:
         job_id = record.get("job_id")
         if not isinstance(attempt_id, str) or not attempt_id.strip():
             raise ValueError("无效的 attempt_id")
-        if not isinstance(state, str) or state not in _CLAIMED_STATES | {"REJECTED"}:
+        allowed_states = _CLAIMED_STATES | set(_SLURM_STATE_MAP.values()) | {
+            "REJECTED", "COMPLETED_UNVALIDATED", "CANCELLED", "FAILED",
+            "TIMEOUT", "NODE_FAIL", "ARTIFACT_INVALID",
+        }
+        if not isinstance(state, str) or state not in allowed_states:
             raise ValueError("无效的认领状态")
         if job_id is not None or state in ("QUEUED", "RUNNING"):
             if not isinstance(job_id, str) or not job_id.isdigit():
@@ -388,9 +407,26 @@ def _parse_squeue(stdout: str) -> List[Dict[str, Any]]:
         if not line.strip():
             continue
         parts = line.split("|")
-        if len(parts) < len(_SQUEUE_FIELDS):
+        if len(parts) >= len(_SQUEUE_FIELDS):
+            # comment 可能含 '|'：固定前 5 列、固定后 4 列，中间全部归入 comment
+            fixed_head = parts[:5]
+            if len(parts) > 10:
+                comment = "|".join(parts[5:-4])
+                tail = parts[-4:]
+            else:
+                comment = parts[5]
+                tail = parts[6:10]
+            row = dict(zip(_SQUEUE_FIELDS[:5], fixed_head))
+            row["comment"] = comment
+            row.update(dict(zip(_SQUEUE_FIELDS[6:], tail)))
+        elif len(parts) == len(_LEGACY_SQUEUE_FIELDS):
+            row = dict(zip(_LEGACY_SQUEUE_FIELDS, parts))
+            row["partition"] = None
+            row["name"] = None
+            row["user"] = None
+        else:
             continue
-        record = dict(zip(_SQUEUE_FIELDS, parts))
+        record = row
         if record["comment"] in ("", "N/A", "(null)"):
             record["comment"] = None
         for key in ("submit_time", "start_time", "end_time"):
@@ -428,7 +464,61 @@ def _action_squeue(args: Mapping[str, Any]) -> Dict[str, Any]:
         token = str(token).strip()
         if not token:
             return _error("token 不能为空")
-    return _squeue(token)
+    result = _squeue(token)
+    if result.get("success") and token is not None and result.get("matched") == 1:
+        path = Path(args["_ledger_path"]) if args.get("_ledger_path") else default_ledger_path()
+        _persist_observation(path, token, result["jobs"][0])
+        result["jobs"] = [result["jobs"][0]]
+    return result
+
+
+def _persist_observation(ledger_path: Path, token: str, job: Mapping[str, Any]) -> None:
+    """把队列唯一匹配的状态与 job_id 写回标准 JSON helper 账本（只写当前活跃路径）。"""
+    try:
+        with _history(ledger_path) as (target, ledger):
+            if target != ledger_path or not target.exists():
+                return
+            record = ledger["attempts"].get(str(token).strip())
+            if not record or record.get("state") in ("REJECTED",):
+                return
+            job_id = str(job.get("job_id") or "")
+            if record.get("job_id") is not None and record["job_id"] != job_id:
+                record["state"] = "NEEDS_RECONCILE"
+                record["updated_at"] = _utc_now_iso()
+                _write_ledger(target, ledger)
+                return
+            slurm_state = str(job.get("slurm_state") or "").upper()
+            mapped = _SLURM_STATE_MAP.get(slurm_state)
+            if mapped:
+                record["state"] = mapped
+            if job_id.isdigit():
+                record["job_id"] = job_id
+            record["slurm_state"] = slurm_state
+            record["updated_at"] = _utc_now_iso()
+            _write_ledger(target, ledger)
+    except (OSError, ValueError):
+        # 状态回写失败不影响实时查询返回值，但下次查询会重新观测
+        logger.warning("无法持久化观测状态到 %s", ledger_path)
+
+
+def _action_reconcile_with_ledger(args: Mapping[str, Any], ledger_path: Path) -> Dict[str, Any]:
+    token = str(args.get("token") or args.get("attempt_token") or "").strip()
+    result = _action_reconcile(args)
+    if result.get("success") and token:
+        if result.get("matched") == 1 and result.get("jobs"):
+            _persist_observation(ledger_path, token, result["jobs"][0])
+        elif result.get("matched", 0) > 1:
+            try:
+                with _history(ledger_path) as (target, ledger):
+                    if target == ledger_path and target.exists():
+                        record = ledger["attempts"].get(token)
+                        if record and record.get("job_id") is None:
+                            record["state"] = "NEEDS_RECONCILE"
+                            record["updated_at"] = _utc_now_iso()
+                            _write_ledger(target, ledger)
+            except (OSError, ValueError):
+                pass
+    return result
 
 
 def _action_reconcile(args: Mapping[str, Any]) -> Dict[str, Any]:
@@ -733,10 +823,36 @@ def _action_state(
             attempt_id=attempt_id or attempt_id_for_token(token),
             job_id=None,
         )
+    state = record.get("state") or "SUBMISSION_UNKNOWN"
+    job_id = record.get("job_id")
+    # 对已认领的 attempt 尽力做只读实时状态刷新（查询失败时保留账本记录状态并注明来源）
+    live_token = record.get("token") or token
+    if live_token and state not in ("REJECTED", "CANCELLED"):
+        sq = _squeue(str(live_token))
+        if sq.get("success"):
+            jobs = sq.get("jobs") or []
+            if len(jobs) == 1:
+                job = jobs[0]
+                _persist_observation(ledger_path, str(live_token), job)
+                state = _SLURM_STATE_MAP.get(str(job.get("slurm_state", "")).upper(), state)
+                job_id = job.get("job_id") or job_id
+            elif len(jobs) > 1:
+                state = "NEEDS_RECONCILE"
+            else:
+                # 不在队列：无 sacct 时不推断完成或失败，保持账本状态并注明不在实时队列
+                return _ok(
+                    state=state,
+                    slurm_state="NOT_IN_QUEUE",
+                    attempt_id=record.get("attempt_id"),
+                    job_id=job_id,
+                    source="ledger",
+                    message="作业不在当前 squeue 中，且无可用历史记账证据；保留账本最后已知状态",
+                )
     return _ok(
-        state=record.get("state") or "SUBMISSION_UNKNOWN",
+        state=state,
         attempt_id=record.get("attempt_id"),
-        job_id=record.get("job_id"),
+        job_id=job_id,
+        source="squeue+ledger",
     )
 
 
@@ -779,10 +895,26 @@ _SACCT_STATE_MAP = {
 
 
 def _sacct_available() -> bool:
-    """Return True if sacct is on PATH and appears usable."""
+    """Return True only if sacct is on PATH AND accounting storage actually answers.
+
+    仅检查 ``shutil.which('sacct')`` 会在 429pro 这类禁用了 AccountingStorage
+    的集群上误报可用。这里执行一次最小 ``sacct`` 探测，并排除禁用提示。
+    """
     import shutil
 
-    return shutil.which("sacct") is not None
+    if shutil.which("sacct") is None:
+        return False
+    try:
+        result = _run(
+            ["sacct", "--noheader", "--parsable2", "--format=JobID", "--starttime=now-1minutes"],
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    combined = f"{result.stdout or ''}\n{result.stderr or ''}".lower()
+    if "accounting storage is disabled" in combined or "slurmdbd" in combined and "error" in combined:
+        return False
+    return result.returncode == 0
 
 
 def _sacct_query(job_id: str) -> Dict[str, Any]:
@@ -889,6 +1021,115 @@ def _action_squeue_job(args: Mapping[str, Any]) -> Dict[str, Any]:
     return _squeue_by_job_id(str(job_id).strip())
 
 
+def _action_receipt(args: Mapping[str, Any]) -> Dict[str, Any]:
+    """只读远端作业目录下的 started/exited 回执（不修改账本，不推断产物有效）。"""
+    from .receipts import validate_receipt_payload
+
+    workdir = args.get("workdir")
+    attempt_id = args.get("attempt_id")
+    if not isinstance(workdir, str) or not os.path.isabs(workdir):
+        return _error("workdir 必须是绝对路径")
+    if not isinstance(attempt_id, str) or not attempt_id.strip() or "/" in attempt_id or ".." in attempt_id:
+        return _error("attempt_id 无效")
+    base = Path(workdir) / ".runledger" / attempt_id
+    result: Dict[str, Any] = {"exited": None, "started": None}
+    for kind in ("exited", "started"):
+        candidate = base / f"receipt.{kind}.json"
+        try:
+            raw = json.loads(candidate.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeError):
+            continue
+        checked = validate_receipt_payload(raw, expected_event=kind, expected_attempt_id=attempt_id)
+        if checked is not None:
+            result[kind] = checked
+    return _ok(receipts=result)
+
+
+def _action_artifacts(args: Mapping[str, Any]) -> Dict[str, Any]:
+    """在产物所在机器上检查 expected_artifacts（只读文件系统，不修改账本）。
+
+    与 ``ssh`` 直连 remote_agent 的 ``artifacts`` 规则一致：相对 workdir 的安全
+    glob、文件非空、可选 ``sha256`` 与 ``contains`` 文本标记；缺失为 ``LOST``，
+    空文件/哈希不符/路径越界为 ``INVALID``。``workdir`` 本身不存在或不是目录
+    时所有产物返回 ``LOST``，而不是把路径错误伪装成其他状态。
+    """
+    workdir_raw = args.get("workdir")
+    checks = args.get("checks") or []
+    if not isinstance(workdir_raw, str) or not workdir_raw.strip() or "\x00" in workdir_raw:
+        return _error("workdir 必须是非空绝对路径", "rejected")
+    base = Path(workdir_raw)
+    if not base.is_absolute():
+        return _error("workdir 必须是绝对路径", "rejected")
+    if not isinstance(checks, list):
+        return _error("checks 必须是列表", "rejected")
+
+    results: List[Dict[str, Any]] = []
+    base_ok = base.is_dir()
+    for spec in checks:
+        if not isinstance(spec, Mapping):
+            results.append({"name": "", "path_pattern": "", "state": "INVALID", "error": "非法产物检查项", "files": []})
+            continue
+        name = str(spec.get("name") or "")
+        pattern = str(spec.get("path_pattern") or "")
+        if not name or not pattern or pattern.startswith("/") or pattern.startswith("\\") or ".." in pattern.replace("\\", "/").split("/"):
+            results.append({
+                "name": name, "path_pattern": pattern, "state": "INVALID",
+                "error": "产物路径必须是相对 workdir 的安全相对路径", "files": [],
+            })
+            continue
+        if not base_ok:
+            results.append({"name": name, "path_pattern": pattern, "state": "LOST", "error": f"workdir 不存在或不是目录: {base}", "files": []})
+            continue
+        expected_sha = spec.get("sha256")
+        must_contain = spec.get("contains")
+        try:
+            matches = sorted(base.glob(pattern))
+        except (ValueError, OSError) as exc:
+            results.append({"name": name, "path_pattern": pattern, "state": "INVALID", "error": f"非法 glob: {exc}", "files": []})
+            continue
+        files: List[Dict[str, Any]] = []
+        for m in matches:
+            try:
+                m.resolve().relative_to(base.resolve())
+            except (OSError, ValueError):
+                continue
+            info: Dict[str, Any] = {
+                "path": str(m.relative_to(base)), "is_file": m.is_file(), "is_dir": m.is_dir(), "size": None,
+            }
+            if m.is_file():
+                try:
+                    info["size"] = m.stat().st_size
+                    if (expected_sha or must_contain) and info["size"] is not None and info["size"] <= 50 * 1024 * 1024:
+                        import hashlib
+                        data = m.read_bytes()
+                        if expected_sha and hashlib.sha256(data).hexdigest() != str(expected_sha).lower():
+                            info["sha256_mismatch"] = True
+                        if must_contain:
+                            info["contains_match"] = str(must_contain) in data.decode("utf-8", errors="replace")
+                except OSError as exc:
+                    info["error"] = str(exc)
+            files.append(info)
+
+        if not files:
+            results.append({"name": name, "path_pattern": pattern, "state": "LOST", "error": f"未找到匹配 {pattern} 的产物", "files": []})
+            continue
+        errs = []
+        for f in files:
+            if f.get("error"):
+                errs.append(f"{f['path']}: {f['error']}")
+            elif f["is_file"] and f.get("size") == 0:
+                errs.append(f"{f['path']}: 文件为空")
+            elif f.get("sha256_mismatch"):
+                errs.append(f"{f['path']}: SHA-256 不匹配")
+            elif must_contain and f["is_file"] and not f.get("contains_match"):
+                errs.append(f"{f['path']}: 未包含预期文本标记")
+        if errs:
+            results.append({"name": name, "path_pattern": pattern, "state": "INVALID", "error": "; ".join(errs), "files": files})
+        else:
+            results.append({"name": name, "path_pattern": pattern, "state": "VALID", "error": None, "files": files})
+    return _ok(workdir=str(base), results=results)
+
+
 # ---------------------------------------------------------------------------
 # Entry points
 # ---------------------------------------------------------------------------
@@ -910,9 +1151,9 @@ def handle_request(
         if action == "submit":
             return _action_submit(args, path)
         if action == "squeue":
-            return _action_squeue(args)
+            return _action_squeue({**args, "_ledger_path": str(path)})
         if action == "reconcile":
-            return _action_reconcile(args)
+            return _action_reconcile_with_ledger(args, path)
         if action == "state":
             return _action_state(args, path)
         if action == "cancel":
@@ -923,6 +1164,10 @@ def handle_request(
             return _action_sacct_available(args)
         if action == "squeue_job":
             return _action_squeue_job(args)
+        if action == "receipt":
+            return _action_receipt(args)
+        if action == "artifacts":
+            return _action_artifacts(args)
         return _error(f"未知 action：{action!r}")
     except Exception as exc:  # pragma: no cover - 兜底
         logger.exception("请求处理异常")
