@@ -1,107 +1,279 @@
-"""Run Ledger MCP server — L0 read-only + L1 preview (v0.3.0).
+"""Run Ledger MCP server (0.1.0 unified tool surface).
 
-Builds an :class:`mcp.server.mcpserver.MCPServer` that exposes the read
-(L0) and preview (L1) tool layers of Run Ledger over MCP stdio. Write tools
-(L2 reconcile/validate and L3 submit/cancel/resolve) are intentionally not
-registered in this version — see ``docs/planning/16-mcp-concept-design.md``.
+Default surface (read + preview only):
+    rl_list, rl_status, rl_show_intent, rl_doctor, rl_preview_submit, rl_preview_cancel
 
-The server process runs on the caller's machine and reaches the cluster
-through :class:`runledger.backends.ssh.SSHBackend`, which in turn drives the
-authoritative helper on the cluster. The MCP server never reads or writes the
-ledger itself.
+Write capabilities are opt-in per capability via ``--allow-write``:
+    --allow-write submit     -> adds rl_submit (requires approval_digest from rl_preview_submit)
+    --allow-write cancel     -> adds rl_cancel (requires approval_digest from rl_preview_cancel)
+    --allow-write reconcile  -> adds rl_reconcile (updates local ledger evidence only)
+
+Security invariants:
+- Every tool delegates to the same :class:`runledger.service.RunService` used by the
+  Python SDK and CLI. MCP invents no retry, approval, or target rules of its own.
+- Never registers ``delivery``, ``ssh_only``, ``controlled``, or ``batch`` tools.
+- Legacy experimental ``--allow-write delivery_submit`` degrades safely to read-only
+  mode with a stderr warning instead of crashing or exposing write tools.
 """
 
 from __future__ import annotations
 
-import threading
-from typing import Optional
+import argparse
+import asyncio
+import json
+import sys
+from typing import Any, Optional
 
 from mcp.server.mcpserver import MCPServer
 
-from ..config import get_config
-from .service import McpServiceError, RunLedgerService
-from .tools.preview_tools import register_preview_tools
-from .tools.read_tools import register_read_tools
+from ..config import Config
+from ..service import RunService, RunServiceError
 
 SERVER_NAME = "run-ledger"
-SERVER_VERSION = "0.3.0"
+
+DEFAULT_TOOL_NAMES = (
+    "rl_list",
+    "rl_status",
+    "rl_show_intent",
+    "rl_doctor",
+    "rl_preview_submit",
+    "rl_preview_cancel",
+)
+
+WRITE_CAPABILITIES = {
+    "submit": "rl_submit",
+    "cancel": "rl_cancel",
+    "reconcile": "rl_reconcile",
+}
 
 _SERVER_INSTRUCTIONS = (
-    "Run Ledger MCP server (v0.3.0 — L0 read + L1 preview). "
-    "L2/L3 write tools are not available in this version. "
-    "NEVER call rl_submit or rl_cancel without first calling rl_preview_submit "
-    "or rl_preview_cancel and showing the result to the user for explicit approval."
+    "Run Ledger MCP server. It is a job lifecycle ledger, not a workflow engine. "
+    "Before calling rl_submit, you MUST call rl_preview_submit, show the full preview "
+    "(script, workdir, resources, guarantees) to the user, and get the user's explicit approval. "
+    "Pass only the returned approval_digest to rl_submit (it is persistent across processes and one-time). "
+    "Never submit with raw scripts, never resubmit on SUBMISSION_UNKNOWN (call rl_reconcile or status first). "
+    "Scheduler COMPLETED does not mean artifacts passed validation. "
+    "Jobs returned with tracked_in_local_ledger=false were submitted outside this local ledger "
+    "(e.g. plain SSH) and are reported from live Slurm queries."
 )
 
 
-def build_server(allow_write: Optional[list[str]] = None) -> MCPServer:
-    """Construct and wire the Run Ledger MCP server.
+def _package_version() -> str:
+    try:
+        from importlib.metadata import version
+        return version("run-ledger")
+    except Exception:
+        return "0.1.0"
 
-    Args:
-        allow_write: Reserved for future L2/L3 gating. In v0.3.0 no write tools
-            exist, so this argument is accepted for forward compatibility only
-            and has no effect. Non-``None`` values are ignored.
 
-    Returns:
-        An ``MCPServer`` with the L0 and L1 tools registered.
-    """
-    # v0.3.0 ships no write tools, so allow_write cannot enable anything yet.
+SERVER_VERSION = _package_version()
+
+
+def _to_json(value: Any) -> str:
+    try:
+        return json.dumps(value, ensure_ascii=False, default=str)
+    except (TypeError, ValueError):
+        return json.dumps(value, ensure_ascii=True, default=str)
+
+
+def _error_json(message: str, code: str = "error", details: Optional[dict] = None) -> str:
+    payload = {"success": False, "error": code, "message": message}
+    if details:
+        payload.update(details)
+    return _to_json(payload)
+
+
+def _normalize_allow_write(allow_write: Optional[list[str]]) -> set[str]:
+    enabled: set[str] = set()
+    if not allow_write:
+        return enabled
+    for raw in allow_write:
+        item = str(raw or "").strip()
+        if not item:
+            continue
+        parts = [p.strip() for p in item.split(",") if p.strip()]
+        for p in parts:
+            if p in WRITE_CAPABILITIES:
+                enabled.add(p)
+            elif p == "delivery_submit":
+                sys.stderr.write(
+                    "[runledger-mcp] WARNING: '--allow-write delivery_submit' was an experimental "
+                    "option from pre-0.1.0 unmerged work and is not supported. "
+                    "MCP remains read-only/preview. To enable unified submission after explicit preview, "
+                    "use '--allow-write submit' instead.\n"
+                )
+                sys.stderr.flush()
+            else:
+                raise ValueError(f"未知的 --allow-write 能力: {p!r}（可选: {sorted(WRITE_CAPABILITIES)}）")
+    return enabled
+
+
+def build_server(
+    allow_write: Optional[list[str]] = None,
+    *,
+    config: Optional[Config] = None,
+    service: Optional[RunService] = None,
+) -> MCPServer:
+    """Build the MCP server with the default L0/L1 tools and opted-in write tools."""
+    enabled_writes = _normalize_allow_write(allow_write)
+    svc = service if service is not None else RunService(config=config)
+
     server = MCPServer(
         SERVER_NAME,
-        version=SERVER_VERSION,
+        version=_package_version(),
         instructions=_SERVER_INSTRUCTIONS,
     )
 
-    # One service (and therefore one SSH backend + DigestStore) per cluster,
-    # for the lifetime of this server instance.  Re-using the instance is what
-    # lets a digest minted by rl_preview_* survive to be consumed by a later
-    # write tool.  The cache is per build_server() call, so independently built
-    # servers (and tests) never share approvals.
-    services: dict[str, RunLedgerService] = {}
-    services_lock = threading.Lock()
+    @server.tool(name="rl_list", description="List jobs currently in the cluster queue (including jobs not tracked in the local ledger, flagged with tracked_in_local_ledger=false). Read-only; never submits or cancels.")
+    async def rl_list(cluster: str, limit: int = 50) -> str:
+        if limit < 1 or limit > 100:
+            return _error_json("limit 必须在 1 到 100 之间", code="invalid_argument")
+        try:
+            jobs = await asyncio.to_thread(svc.list_jobs, cluster=cluster, limit=limit)
+            return _to_json(jobs)
+        except RunServiceError as exc:
+            return _error_json(exc.message, code=exc.code, details=exc.details)
 
-    def service_factory(cluster_name: str) -> RunLedgerService:
-        service = services.get(cluster_name)
-        if service is not None:
-            return service
-        with services_lock:
-            service = services.get(cluster_name)
-            if service is None:
-                cfg = get_config()
-                cluster = cfg.get_cluster(cluster_name)
-                service = RunLedgerService(cluster_name, cluster)
-                services[cluster_name] = service
-            return service
+    @server.tool(name="rl_status", description="Get status by Slurm job_id or attempt_id. Pass job_id for a numeric Slurm job id (works even if submitted via plain SSH outside RunLedger), or attempt_id for a tracked attempt UUID. Read-only.")
+    async def rl_status(cluster: str, job_id: str = "", attempt_id: str = "") -> str:
+        target = (attempt_id or job_id or "").strip()
+        if not target:
+            return _error_json("请提供 job_id 或 attempt_id", code="invalid_argument")
+        try:
+            return _to_json(await asyncio.to_thread(svc.status, target, cluster=cluster))
+        except RunServiceError as exc:
+            return _error_json(exc.message, code=exc.code, details=exc.details)
 
-    register_read_tools(server, service_factory)
-    register_preview_tools(server, service_factory)
+    @server.tool(name="rl_show_intent", description="Show a recorded attempt's lifecycle state and details by attempt_id (UUID) from the local ledger. Read-only.")
+    async def rl_show_intent(cluster: str, attempt_id: str) -> str:
+        if not attempt_id or not attempt_id.strip():
+            return _error_json("attempt_id 不能为空", code="invalid_argument")
+        try:
+            data = await asyncio.to_thread(svc.status, attempt_id.strip(), cluster=cluster)
+            if not data.get("tracked_in_local_ledger"):
+                return _error_json(data.get("message") or "本机账本未找到该 attempt_id", code="not_found")
+            return _to_json(data)
+        except RunServiceError as exc:
+            return _error_json(exc.message, code=exc.code, details=exc.details)
+
+    @server.tool(name="rl_doctor", description="Layered health check for a cluster (local config, process loaded version/ledger, remote SSH reachability and sbatch availability).")
+    async def rl_doctor(cluster: str, verify_remote: bool = True) -> str:
+        try:
+            report = await asyncio.to_thread(svc.doctor, cluster=cluster, verify_remote=verify_remote)
+            report["version"] = _package_version()
+            if report.get("ok") and isinstance(report.get("remote_verification"), dict):
+                pong = report["remote_verification"]
+                if pong.get("version") is not None:
+                    report["helper_or_agent_version"] = pong.get("version")
+            return _to_json(report)
+        except RunServiceError as exc:
+            return _error_json(exc.message, code=exc.code, details=exc.details)
+
+    @server.tool(name="rl_preview_submit", description="Preview a submission plan without submitting. Provide job_script (+ optional workdir) OR spec_file (TOML). Returns the exact final job_script (with receipt wrapper), workdir, resources, guarantees, and an approval_digest valid across processes. Show this preview to the user and get explicit approval before calling rl_submit.")
+    async def rl_preview_submit(
+        cluster: str,
+        job_script: str = "",
+        workdir: str = "",
+        spec_file: str = "",
+        resources_summary: str = "",
+    ) -> str:
+        try:
+            result = await asyncio.to_thread(
+                svc.preview_submit,
+                cluster=cluster,
+                job_script=job_script or None,
+                workdir=workdir or None,
+                spec_file=spec_file or None,
+            )
+            if resources_summary:
+                result["preview"]["resources_summary"] = resources_summary
+            result["digest"] = result["approval_digest"]
+            return _to_json(result)
+        except RunServiceError as exc:
+            return _error_json(exc.message, code=exc.code, details=exc.details)
+
+    @server.tool(name="rl_preview_cancel", description="Preview canceling a Slurm job_id. Does NOT cancel anything. Returns an approval_digest to pass to rl_cancel after explicit user approval.")
+    async def rl_preview_cancel(cluster: str, job_id: str) -> str:
+        try:
+            result = await asyncio.to_thread(svc.preview_cancel, job_id, cluster=cluster)
+            result["digest"] = result["preview"]["digest"]
+            return _to_json(result)
+        except RunServiceError as exc:
+            return _error_json(exc.message, code=exc.code, details=exc.details)
+
+    if "submit" in enabled_writes:
+
+        @server.tool(name="rl_submit", description="Submit ONLY an already previewed plan using its exact approval_digest from rl_preview_submit. You must have shown the preview to the user and received explicit user approval first. Never pass raw scripts here. On SUBMISSION_UNKNOWN, never retry; run reconcile/status instead.")
+        async def rl_submit(cluster: str, approval_digest: str) -> str:
+            if not approval_digest or not approval_digest.strip():
+                return _error_json("rl_submit 只接受 approval_digest（请先调用 rl_preview_submit 获得预览并由用户批准）", code="approval_required")
+            try:
+                res = await asyncio.to_thread(
+                    svc.submit,
+                    approval_digest=approval_digest.strip(),
+                    cluster=cluster,
+                    caller="mcp",
+                    enforce_approval=True,
+                )
+                return _to_json(res)
+            except RunServiceError as exc:
+                return _error_json(exc.message, code=exc.code, details=exc.details)
+
+    if "cancel" in enabled_writes:
+
+        @server.tool(name="rl_cancel", description="Cancel a Slurm job using the approval_digest from rl_preview_cancel after showing that cancel preview to the user and getting explicit approval.")
+        async def rl_cancel(cluster: str, approval_digest: str, job_id: str = "") -> str:
+            if not approval_digest or not approval_digest.strip():
+                return _error_json("rl_cancel 需要 rl_preview_cancel 返回的 approval_digest", code="approval_required")
+            try:
+                res = await asyncio.to_thread(
+                    svc.cancel,
+                    job_id=job_id or None,
+                    approval_digest=approval_digest.strip(),
+                    cluster=cluster,
+                    caller="mcp",
+                    enforce_approval=True,
+                )
+                return _to_json(res)
+            except RunServiceError as exc:
+                return _error_json(exc.message, code=exc.code, details=exc.details)
+
+    if "reconcile" in enabled_writes:
+
+        @server.tool(name="rl_reconcile", description="Reconcile an attempt/job (by attempt_id, token, job_id, or intent_key) against scheduler queues and receipts, updating local ledger evidence. Never submits new jobs.")
+        async def rl_reconcile(cluster: str, target: str) -> str:
+            if not target or not target.strip():
+                return _error_json("target 不能为空", code="invalid_argument")
+            try:
+                res = await asyncio.to_thread(svc.reconcile, target.strip(), cluster=cluster)
+                return _to_json(res)
+            except RunServiceError as exc:
+                return _error_json(exc.message, code=exc.code, details=exc.details)
 
     return server
 
 
-async def run_stdio() -> None:
-    """Run the MCP server over stdio until the transport closes."""
-    server = build_server()
+async def run_stdio(allow_write: Optional[list[str]] = None) -> None:
+    server = build_server(allow_write=allow_write)
     await server.run_stdio_async()
 
 
-def main() -> None:
-    """Console entry point for ``runledger-mcp`` (stdio transport)."""
-    import argparse
-    import asyncio
-
-    parser = argparse.ArgumentParser(
-        prog="runledger-mcp",
-        description="Run Ledger MCP server (stdio)",
-    )
+def main(argv: Optional[list[str]] = None) -> None:
+    parser = argparse.ArgumentParser(prog="runledger-mcp", description="Run Ledger MCP server (stdio)")
+    parser.add_argument("--version", action="version", version=f"run-ledger-mcp {SERVER_VERSION}")
     parser.add_argument(
-        "--version",
-        action="version",
-        version=f"run-ledger-mcp {SERVER_VERSION}",
+        "--allow-write",
+        action="append",
+        default=[],
+        metavar="CAPABILITY",
+        help="逐个启用写能力（可重复指定）：submit, cancel, reconcile。默认只读/预览。",
     )
-    parser.parse_args()
-    asyncio.run(run_stdio())
+    args = parser.parse_args(argv)
+    try:
+        asyncio.run(run_stdio(args.allow_write))
+    except ValueError as exc:
+        sys.stderr.write(f"[runledger-mcp] 启动参数错误: {exc}\n")
+        raise SystemExit(4) from None
 
 
-# Re-exported for callers that need to catch service-layer errors.
-__all__ = ["build_server", "run_stdio", "main", "McpServiceError"]
+__all__ = ["build_server", "run_stdio", "main", "SERVER_NAME", "SERVER_VERSION", "DEFAULT_TOOL_NAMES", "WRITE_CAPABILITIES"]
