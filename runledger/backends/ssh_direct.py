@@ -21,7 +21,7 @@ import uuid
 from typing import Any, Dict, List, Mapping, Optional
 
 from ..models import AttemptState, ReconciliationResult, SubmissionResult
-from ..remote_agent import _self_contained_source, remote_agent_installer
+from ..remote_agent import _self_contained_source, remote_agent_installer, remote_agent_wrapper_installer
 from .ssh import SSHBackendError, SSHConnectionError, SSHProtocolError, SSHTimeoutError
 from ..errors import SbatchOutcomeUnknown, SbatchRejected
 
@@ -66,7 +66,7 @@ class SshDirectBackend:
         self.port = int(port) if port is not None else None
         if self.port is not None and not (1 <= self.port <= 65535):
             raise ValueError(f"非法端口: {self.port}")
-        self.identity_file = identity_file
+        self.identity_file = os.path.normpath(os.path.expanduser(identity_file)) if identity_file else None
         self.timeout_sec = float(timeout_sec)
         self.submit_timeout_sec = float(submit_timeout_sec)
         self.connect_timeout_sec = float(connect_timeout_sec)
@@ -87,6 +87,7 @@ class SshDirectBackend:
         if self.port is not None:
             cmd.extend(["-p", str(self.port)])
         if self.identity_file:
+            cmd.extend(["-o", "IdentitiesOnly=yes"])
             cmd.extend(["-i", self.identity_file])
         cmd.append(self.ssh_target)
         return cmd
@@ -109,12 +110,17 @@ class SshDirectBackend:
             return
         install_cmd, exec_cmd, _sha = remote_agent_installer()
         source = _self_contained_source().encode("utf-8")
+        wrap_cmd, wrap_script = remote_agent_wrapper_installer()
         argv = self._ssh_base_argv()
-        argv.append(install_cmd)
         try:
             proc = subprocess.run(
-                argv, input=source, capture_output=True, timeout=self.timeout_sec,
+                [*argv, install_cmd], input=source, capture_output=True, timeout=self.timeout_sec,
             )
+            if proc.returncode == 0:
+                proc = subprocess.run(
+                    [*self._ssh_base_argv(), wrap_cmd], input=wrap_script.encode("utf-8"),
+                    capture_output=True, timeout=self.timeout_sec,
+                )
         except subprocess.TimeoutExpired as exc:
             raise SSHTimeoutError("安装远端临时执行器超时") from exc
         except OSError as exc:

@@ -180,7 +180,8 @@ class ClusterConfig:
         self.host = host
         self.user = user
         self.port = port
-        self.identity_file = identity_file
+        # 配置中的私钥路径支持 ~ 简写并统一展开为绝对路径，避免 subprocess 直接传给 ssh 时找不到 ~
+        self.identity_file = os.path.normpath(os.path.expanduser(identity_file)) if identity_file else None
         self.ledger_path = ledger_path
         self.helper_command = helper_command or "python3 -m runledger.helper"
         self.timeout_sec = int(timeout_sec) if timeout_sec is not None else 30

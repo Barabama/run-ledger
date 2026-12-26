@@ -43,6 +43,8 @@ helper 也兼容旧式 ``{"command": ..., "params": {...}}`` 请求。
 
 from __future__ import annotations
 
+import os
+
 import json
 import logging
 import subprocess
@@ -283,7 +285,8 @@ class SSHBackend:
         self.timeout_sec = int(timeout_sec)
         self.submit_timeout_sec = int(submit_timeout_sec)
         self.connect_timeout_sec = int(connect_timeout_sec)
-        self.ssh_key = ssh_key
+        resolved_key = ssh_key if ssh_key is not None else config.get("ssh_key") or config.get("identity_file")
+        self.ssh_key = os.path.normpath(os.path.expanduser(str(resolved_key))) if resolved_key else None
         self.helper_command = helper_command
         self.ledger_path = ledger_path
 
@@ -308,6 +311,7 @@ class SSHBackend:
             # 显式端口才传 -p；否则让 ssh 别名/ssh_config 决定
             cmd.extend(["-p", str(self.port)])
         if self.ssh_key:
+            cmd.extend(["-o", "IdentitiesOnly=yes"])
             cmd.extend(["-i", self.ssh_key])
         # ssh 在 target 之后的所有参数会拼成远端 shell 命令
         cmd.append(self.ssh_target)

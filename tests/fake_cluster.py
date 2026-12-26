@@ -58,14 +58,30 @@ if ".cache/runledger" in remote_cmd and "cat >" in remote_cmd:
     raw_bytes = stdin_data.encode("utf-8")
     cache_dir = fake_home / ".cache" / "runledger"
     cache_dir.mkdir(parents=True, exist_ok=True)
+    m_wrap = re.search(r'run_agent_([0-9a-f]+)\.sh', remote_cmd)
     m = re.search(r'rl_agent_([0-9a-f]+)\.py', remote_cmd)
-    fname = f"rl_agent_{m.group(1)}.py" if m else "rl_agent_test.py"
+    if m_wrap:
+        fname = f"run_agent_{m_wrap.group(1)}.sh"
+    else:
+        fname = f"rl_agent_{m.group(1)}.py" if m else "rl_agent_test.py"
     (cache_dir / fname).write_bytes(raw_bytes)
     sys.exit(0)
+
+# 模拟执行 run_agent_<sha>.sh：解析其中的 AGENT= 行确定目标 agent 文件后执行
+m_sh = re.search(r'run_agent_[0-9a-f]+\.sh', remote_cmd)
+if m_sh:
+    sh_file = fake_home / ".cache" / "runledger" / m_sh.group(0)
+    if sh_file.is_file():
+        sh_txt = sh_file.read_text(encoding="utf-8")
+        m_py = re.search(r'rl_agent_[0-9a-f]+\.py', sh_txt)
+        remote_cmd = f"python3 $HOME/.cache/runledger/{m_py.group(0)}"
+        tokens = ["python3", remote_cmd.split()[-1]]
 
 tokens = shlex.split(remote_cmd)
 if len(tokens) >= 3 and tokens[0] == "bash" and tokens[1] == "-lc":
     inner_tokens = shlex.split(tokens[2])
+elif len(tokens) >= 3 and tokens[0] == "bash" and tokens[1] == "-l":
+    inner_tokens = tokens[2:]
 else:
     inner_tokens = tokens
 
@@ -117,6 +133,9 @@ m_agent = re.search(r"rl_agent_[0-9a-f]+\.py", remote_cmd)
 assert m_agent, f"could not find rl_agent filename in remote command: {remote_cmd!r}"
 script_arg = fake_home / ".cache" / "runledger" / m_agent.group(0)
 src = script_arg.read_text(encoding="utf-8")
+
+# 模拟 bash -lc '候选链': 在模拟环境中只执行第一个能加载 agent 源码的解释器
+# （提取候选命令列表而非盲目执行 shell 控制流，保证模拟环境不依赖 Windows cmd 引号转义）
 out_buf, err_buf = io.StringIO(), io.StringIO()
 try:
     try:

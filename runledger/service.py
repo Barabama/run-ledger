@@ -1021,8 +1021,12 @@ class RunService:
                     gw = self.gateway_for(cluster_name)
                     profile = self.get_profile(cluster_name, require_explicit=False)
                     data["live_slurm"] = self._query_job_live(gw, str(attempt.job_id), profile)
+                    live = data["live_slurm"]
+                    if live.get("success") and live.get("slurm_state"):
+                        data["live_slurm_state"] = live["slurm_state"]
                 except Exception as exc:
                     data["live_slurm"] = {"error": str(exc), "available": False}
+            data.setdefault("slurm_state", getattr(attempt, "slurm_state", None))
             return data
 
         if probe.isdigit():

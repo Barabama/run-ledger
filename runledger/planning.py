@@ -62,6 +62,159 @@ def _resource_spec_from_mapping(data: Mapping[str, Any]) -> ResourceSpec:
         raise PlanError(f"资源配置无效: {exc}") from exc
 
 
+def _merge_resources_into_script(
+    job_script: str,
+    resources: ResourceSpec | Mapping[str, Any],
+) -> tuple[str, ResourceSpec]:
+    """把调用方显式给定的资源字段合并进最终脚本，保证计划记录的资源与实际提交字节一致。
+
+    规则（对所有集群一致，不为特定集群开专用口子）：
+    - ``Mapping`` 输入只合并其中**显式给出**的字段（避免默认 ``cpu=1`` 覆盖脚本原有的 ``--cpus-per-task``）；
+      合并后用脚本所有 directives 解析出最终 ``ResourceSpec`` 元数据。
+    - ``ResourceSpec`` 输入把其核心资源字段与已设置的可选字段合并。
+    - 若脚本已声明同名指令且值不一致，明确报 ``PlanError``（不静默改写用户脚本或忽略参数）。
+    """
+    field_to_opts: dict[str, tuple[str, ...]] = {
+        "cpu": ("cpus-per-task", "c"),
+        "memory_gb": ("mem", "m"),
+        "time_limit_min": ("time", "t"),
+        "partition": ("partition", "p"),
+        "nodelist": ("nodelist", "w"),
+        "account": ("account", "A"),
+        "qos": ("qos", "q"),
+        "job_name": ("job-name", "J"),
+        "gres": ("gres",),
+        "gpu_count": ("gres",),
+        "gpu_type": ("gres",),
+    }
+    key_aliases = {"cpus_per_task": "cpu", "mem": "memory_gb", "time": "time_limit_min", "job-name": "job_name"}
+
+    if isinstance(resources, ResourceSpec):
+        # ResourceSpec 的默认值代表“未显式指定”（cpu=1, memory_gb=2.0, time_limit_min=60, partition="partCPU", gpu_count=0）。
+        # 若脚本已声明该选项，以脚本声明为准（避免默认 partition=partCPU 误伤无默认分区的集群）；
+        # 若脚本未声明该选项，则把 ResourceSpec 的值补齐进脚本。
+        given: dict[str, Any] = {
+            "cpu": resources.cpu if resources.cpu != 1 else None,
+            "memory_gb": resources.memory_gb if resources.memory_gb != 2.0 else None,
+            "time_limit_min": resources.time_limit_min if resources.time_limit_min != 60 else None,
+            "partition": resources.partition if resources.partition != "partCPU" else None,
+        }
+        for k in ("nodelist", "account", "qos", "job_name", "gres", "gpu_type"):
+            if getattr(resources, k, None) is not None:
+                given[k] = getattr(resources, k)
+        if resources.gpu_count:
+            given["gpu_count"] = resources.gpu_count
+        given.update(resources.extra_kwargs)
+    else:
+        raw_map = {key_aliases.get(str(k), str(k)): v for k, v in resources.items()}
+        # 复用 ResourceSpec 校验值格式，但只合并显式给出的键
+        _resource_spec_from_mapping(raw_map)
+        given = dict(raw_map)
+
+    original_script = job_script
+    directives, body = split_script(job_script)
+    opts = parse_sbatch_directives(directives)
+
+    for field, value in given.items():
+        if value is None:
+            continue
+        if field == "gpu_count" or field == "gpu_type":
+            # 由 gpu_count/gpu_type/gres 统一在下面处理
+            continue
+        if field == "gres":
+            # gres 与 gpu_count/gpu_type 统一在下方 GPU 块处理，避免重复生成 --gres
+            continue
+        if field not in field_to_opts and field not in opts:
+            # 额外 sbatch 长选项（如 constraint）
+            long_name = field.replace("_", "-")
+            if long_name in opts and value is not True:
+                if str(opts[long_name]) != str(value):
+                    raise PlanError(f"资源 {long_name}={value} 与脚本声明 --{long_name}={opts[long_name]} 冲突")
+            if long_name not in opts and value is not False and value is not None:
+                directives.append(f"#SBATCH --{long_name}" if value is True else f"#SBATCH --{long_name}={value}")
+            continue
+
+        names = field_to_opts.get(field, (field,))
+        primary = names[0]
+        existing_val = None
+        for n in names:
+            if n in opts:
+                existing_val = opts[n]
+                break
+
+        if field == "memory_gb":
+            new_repr = f"{int(round(float(value) * 1024))}M" if float(value) != int(float(value)) or float(value) < 1 else f"{int(float(value))}G"
+            if existing_val is not None and abs(_parse_mem_gb(str(existing_val)) - float(value)) > 1e-6:
+                raise PlanError(f"resources.{field}={value} 与脚本 --mem={existing_val} 冲突")
+        elif field == "time_limit_min":
+            new_repr = str(int(value))
+            if existing_val is not None and _parse_time_min(str(existing_val)) != int(value):
+                raise PlanError(f"resources.{field}={value} 与脚本 --time={existing_val} 冲突")
+        else:
+            new_repr = str(value)
+            if existing_val is not None and str(existing_val) != new_repr:
+                raise PlanError(f"resources.{field}={value} 与脚本 --{primary}={existing_val} 冲突")
+
+        if existing_val is None and new_repr != "" and value is not None:
+            directives.append(f"#SBATCH --{primary}={new_repr}")
+
+    # GPU 资源合并：显式 gres 优先于 gpu_count（与 ResourceSpec 语义一致），绝不重复生成 --gres
+    if given.get("gres") is not None:
+        want_gres = str(given["gres"])
+        if "gres" in opts and str(opts["gres"]) != want_gres:
+            raise PlanError(f"resources.gres={want_gres} 与脚本 --gres={opts['gres']} 冲突")
+        if "gres" not in opts and want_gres:
+            directives.append(f"#SBATCH --gres={want_gres}")
+    elif given.get("gpu_count"):
+        label = f"gpu:{given['gpu_type']}" if given.get("gpu_type") else "gpu"
+        want_gres = f"{label}:{int(given['gpu_count'])}"
+        if "gres" in opts and str(opts["gres"]) != want_gres:
+            raise PlanError(f"resources gres={want_gres} 与脚本 --gres={opts['gres']} 冲突")
+        if "gres" not in opts:
+            directives.append(f"#SBATCH --gres={want_gres}")
+
+    # 若 directives 未变化，直接返回原始脚本字节，确保零差异
+    orig_dir, orig_body = split_script(original_script)
+    if directives == orig_dir:
+        text = original_script
+    else:
+        text = "#!/bin/bash\n" + "\n".join(directives) + "\n" + "\n".join(body) + "\n"
+    check_opts, _ = split_script(text)
+    final_opts = parse_sbatch_directives(check_opts)
+    # 最终元数据永远由实际提交的脚本指令解析得出，保证 plan.resources 与脚本严格一致
+    final_spec = _resource_spec_from_directives(final_opts)
+    known_long_opts = {
+        "cpus-per-task", "mem", "time", "partition", "nodelist",
+        "account", "qos", "job-name", "gres", "chdir",
+    }
+    known_short_opts = {"c", "m", "t", "p", "w", "A", "q", "J"}
+    extra_directives: dict[str, Any] = {}
+    for opt_key, opt_val in final_opts.items():
+        if opt_key in known_long_opts or opt_key in known_short_opts:
+            continue
+        norm_key = opt_key.replace("-", "_")
+        val: Any = True if opt_val == "" else opt_val
+        extra_directives[norm_key] = val
+    if extra_directives:
+        combined_kwargs = dict(final_spec.extra_kwargs)
+        combined_kwargs.update(extra_directives)
+        final_spec = ResourceSpec(
+            cpu=final_spec.cpu,
+            memory_gb=final_spec.memory_gb,
+            gpu_count=final_spec.gpu_count,
+            time_limit_min=final_spec.time_limit_min,
+            partition=final_spec.partition,
+            nodelist=final_spec.nodelist,
+            account=final_spec.account,
+            qos=final_spec.qos,
+            job_name=final_spec.job_name,
+            gres=final_spec.gres,
+            gpu_type=final_spec.gpu_type,
+            **combined_kwargs,
+        )
+    return text, final_spec
+
+
 def _parse_artifacts(raw: Any) -> List[Artifact]:
     if raw is None:
         return []
@@ -233,10 +386,9 @@ class SubmissionPlan:
             directives, _ = split_script(job_script)
             opts = parse_sbatch_directives(directives)
             resource_spec = _resource_spec_from_directives(opts)
-        elif isinstance(resources, ResourceSpec):
-            resource_spec = resources
         else:
-            resource_spec = _resource_spec_from_mapping(resources)
+            # 显式 resources 必须写入最终脚本字节，保证预览/提交一致且 plan.resources 与脚本一致
+            job_script, resource_spec = _merge_resources_into_script(job_script, resources)
 
         directives, _ = split_script(job_script)
         opts = parse_sbatch_directives(directives)
@@ -397,7 +549,9 @@ class SubmissionPlan:
         if isinstance(resources_section, Mapping):
             resource_spec = _resource_spec_from_mapping(resources_section)
         elif isinstance(doc.get("job_script"), str):
-            # 旧式 job_script 规格只给 token 时也允许从脚本提取资源
+            # 未给 [resources] 时从脚本自身指令提取资源，避免默认 partCPU 与脚本分区冲突
+            resource_spec = None
+        elif isinstance(doc.get("script"), str):
             resource_spec = None
         else:
             resource_spec = ResourceSpec()
@@ -459,6 +613,13 @@ class SubmissionPlan:
 
 
 def _resource_spec_from_directives(opts: Mapping[str, str]) -> ResourceSpec:
+    opts = dict(opts)
+    for short, long_name in (
+        ("c", "cpus-per-task"), ("m", "mem"), ("t", "time"), ("p", "partition"),
+        ("w", "nodelist"), ("A", "account"), ("q", "qos"), ("J", "job-name"),
+    ):
+        if long_name not in opts and short in opts:
+            opts[long_name] = opts[short]
     kwargs: dict[str, Any] = {}
     if opts.get("cpus-per-task"):
         try:
@@ -492,7 +653,8 @@ def _parse_mem_gb(text: str) -> float:
         raise PlanError(f"无法解析内存规格 {text!r}（支持如 8G、8192M、64G）")
     value = float(match.group(1))
     unit = match.group(2).upper()
-    factor = {"": 1.0, "K": 1 / (1024 * 1024), "M": 1 / 1024, "G": 1.0, "T": 1024.0}[unit]
+    # Slurm 规范：--mem 不带单位后缀时单位为 MB（与 to_sbatch_flags 输出 --mem={GiB*1024} 一致）
+    factor = {"": 1 / 1024, "K": 1 / (1024 * 1024), "M": 1 / 1024, "G": 1.0, "T": 1024.0}[unit]
     return round(value * factor, 4)
 
 

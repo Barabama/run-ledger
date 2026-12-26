@@ -83,7 +83,11 @@ def _utc_now() -> str:
 
 
 def _run_cmd(cmd: List[str], timeout: float) -> subprocess.CompletedProcess:
-    return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
+    # Python 3.6 兼容写法（部分 HPC 如 CentOS 7 默认 python3 为 3.6）：不使用 capture_output=/text=
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+    out = proc.stdout.decode("utf-8", errors="replace") if isinstance(proc.stdout, bytes) else (proc.stdout or "")
+    err = proc.stderr.decode("utf-8", errors="replace") if isinstance(proc.stderr, bytes) else (proc.stderr or "")
+    return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
 
 
 def _parse_squeue(stdout: str) -> List[Dict[str, Any]]:
@@ -795,15 +799,30 @@ def _self_contained_source() -> str:
     """返回可直接传给远端 ``python3 -c`` 的自包含 Python 源码。
 
     请求 JSON 通过远端 stdin 传入，避免命令行长度上限。
+    为兼容默认 ``python3`` 仍为 Python 3.6 的 HPC 集群（如 CentOS 7），
+    抽取远端函数时移除类型注解与 ``from __future__`` 语句（仓库源码保留类型注解）。
     """
     import ast
+    import copy
 
     raw = Path(__file__).read_text(encoding="utf-8")
     tree = ast.parse(raw)
     keep: list = []
     for node in tree.body:
         if isinstance(node, (ast.Import, ast.ImportFrom, ast.FunctionDef)):
-            keep.append(node)
+            if isinstance(node, ast.ImportFrom) and node.module == "__future__":
+                continue
+            node_copy = copy.deepcopy(node)
+            if isinstance(node_copy, ast.FunctionDef):
+                node_copy.returns = None
+                node_copy.type_comment = None
+                for a in list(node_copy.args.args) + list(node_copy.args.kwonlyargs):
+                    a.annotation = None
+                if node_copy.args.vararg is not None:
+                    node_copy.args.vararg.annotation = None
+                if node_copy.args.kwarg is not None:
+                    node_copy.args.kwarg.annotation = None
+            keep.append(node_copy)
         elif isinstance(node, ast.Assign):
             # 仅保留普通常量赋值，跳过 _BOOTSTRAP_TEMPLATE 等自引用串
             if isinstance(node.targets[0], ast.Name) and node.targets[0].id in (
@@ -847,13 +866,15 @@ def remote_command_prefix() -> str:
 def remote_agent_installer() -> tuple[str, str, str]:
     """返回 ``(安装命令, agent 执行命令, 版本 sha)``。
 
-    - 安装命令通过远端 ``sh`` 执行，脚本源码从 stdin 传入，写入用户家目录下的
-      ``~/.cache/runledger/``（内容寻址文件名，临时文件 + 原子 mv，权限 0700）；
-      不写系统目录、不需要 sudo、不在远端 ``pip install``。
-    - 安装完成后执行 ``python3 ~/.cache/runledger/rl_agent_<sha>.py``（短命令）。
+    - 安装命令通过远端 shell 执行，自包含 agent 源码经 stdin 原子写入
+      ``~/.cache/runledger/rl_agent_<sha>.py``（0700），无需在远端安装 runledger 包。
+    - ``run_agent_<sha>.sh`` 解释器选择脚本也由 :func:`remote_agent_shell_wrapper` 生成并
+      在安装阶段写入远端缓存；``exec_cmd`` 本身不含双引号、圆括号、竖线或重定向符，
+      保证 Windows ``cmd.exe``（含 ``.cmd`` 包装脚本 ``%*`` 传参）与 ssh 多层转义下零失真。
+    - 解释器选择器在远端本地脚本内运行：优先 ``python3``，若版本 <3.6 或不存在则回退到
+      ``python3.12``/``3.11``/``3.10``/``3.9``/``3.8``/标准路径，最后尝试 module load python/3。
     """
     import hashlib
-    import shlex
 
     source = _self_contained_source()
     sha = hashlib.sha256(source.encode("utf-8")).hexdigest()[:16]
@@ -864,8 +885,45 @@ def remote_agent_installer() -> tuple[str, str, str]:
         'trap \'rm -f "$t"\' EXIT; '
         'cat > "$t"; chmod 700 "$t"; mv -f "$t" "$f"; trap - EXIT'
     )
-    exec_cmd = f"bash -lc {shlex.quote(f'python3 ~/.cache/runledger/rl_agent_{sha}.py')}"
+    # bash -l 以登录 shell 执行远端本地包装脚本：既加载 /etc/profile（module 函数与 PATH），
+    # 又保持命令行零双引号、零圆括号、零竖线，跨平台 ssh 与 Windows cmd.exe (%*) 零转义风险。
+    exec_cmd = f"bash -l ~/.cache/runledger/run_agent_{sha}.sh"
     return install_cmd, exec_cmd, sha
+
+
+def remote_agent_wrapper_installer() -> tuple[str, str]:
+    """返回 ``(安装包装脚本命令, 包装脚本内容)``：写入远端 ``run_agent_<sha>.sh``。"""
+    import hashlib
+
+    sha = hashlib.sha256(_self_contained_source().encode("utf-8")).hexdigest()[:16]
+    install_cmd = (
+        "umask 077; set -eu; "
+        'd="$HOME/.cache/runledger"; mkdir -p "$d"; '
+        f'f="$d/run_agent_{sha}.sh"; t="$d/.run_agent_{sha}.$$.tmp"; '
+        'trap \'rm -f "$t"\' EXIT; '
+        'cat > "$t"; chmod 700 "$t"; mv -f "$t" "$f"; trap - EXIT'
+    )
+    script = (
+        "#!/bin/bash\n"
+        "[ -f /etc/profile ] && . /etc/profile >/dev/null 2>&1 < /dev/null || true\n"
+        f'AGENT="$HOME/.cache/runledger/rl_agent_{sha}.py"\n'
+        'PYBIN=""\n'
+        "for c in python3 python3.13 python3.12 python3.11 python3.10 python3.9 python3.8 /usr/local/bin/python3 /usr/bin/python3; do\n"
+        '  if command -v "$c" >/dev/null 2>&1; then\n'
+        '    cand=$(command -v "$c")\n'
+        '    if "$cand" -c "import sys; sys.exit(0 if sys.version_info >= (3,6) else 1)" >/dev/null 2>&1 < /dev/null; then PYBIN="$cand"; break; fi\n'
+        "  fi\n"
+        "done\n"
+        'if [ -z "$PYBIN" ] && command -v module >/dev/null 2>&1; then\n'
+        "  mname=$(module -t avail python/3 </dev/null 2>&1 | awk '/python\\/3/ {print}' | sort -V | tail -n 1)\n"
+        '  if [ -n "$mname" ] && module load "$mname" >/dev/null 2>&1 < /dev/null; then\n'
+        '    if command -v python3 >/dev/null 2>&1; then PYBIN=$(command -v python3); fi\n'
+        "  fi\n"
+        "fi\n"
+        'if [ -z "$PYBIN" ]; then echo "no Python>=3.6 interpreter available on $(hostname)" >&2; exit 127; fi\n'
+        'exec "$PYBIN" "$AGENT"\n'
+    )
+    return install_cmd, script
 
 
 def shlex_quote(value: str) -> str:

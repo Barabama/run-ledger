@@ -52,7 +52,7 @@ def _submit_demo(svc, tmp_path, fc, work_posix="/work/review", extra_directives=
     script = f"#!/bin/bash\n#SBATCH --partition=partCPU\n{extra_directives}echo hello > result.txt\n"
     prev = svc.preview_submit(cluster="demo", job_script=script, workdir=work_posix)
     sub = svc.submit(approval_digest=prev["approval_digest"], cluster="demo")
-    assert sub["success"] is True, sub
+    assert sub["success"] is True, (sub.get("message"), sub.get("state"), sub.get("job_id"))
     return sub, wd
 
 
@@ -308,3 +308,167 @@ def test_cli_exit_codes_for_query_failure_cancel_unknown_and_validate_failed(ssh
         val2 = _run_cli_proc(["validate", sub2["attempt_id"], "--json", "--cluster", "demo"], cfg_dir, state_dir, fc)
         assert val2.returncode == 1, (val2.returncode, val2.stdout)
         assert json.loads(val2.stdout)["artifact_state"] == "EXECUTION_FAILED"
+
+
+# ---------------------------------------------------------------------------
+# 真实集群 Canary 暴露并回流到通用模块的缺陷回归测试（离线执行）
+# ---------------------------------------------------------------------------
+
+
+def test_canary_finding_explicit_resources_are_written_into_script_directives():
+    """通用缺陷回归：传 resources={'partition': 'Agent2'} 必须写入脚本，否则无默认分区的集群会拒绝提交。"""
+    from runledger.planning import SubmissionPlan
+
+    cfg = Config({"c": ClusterConfig("c", host="c.invalid", mode="ssh")}, default_cluster="c")
+    base_script = "#!/bin/bash\n#SBATCH --cpus-per-task=8\necho compute > out.txt\n"
+
+    plan = SubmissionPlan.from_script(
+        base_script, cluster="c", workdir="/work/r", resources={"partition": "Agent2"}, config=cfg,
+    )
+    directives, _ = split_script(plan.script)
+    opts = parse_sbatch_directives(directives)
+    assert opts["partition"] == "Agent2", "显式 resources.partition 未写入 #SBATCH 指令"
+    assert opts["cpus-per-task"] == "8", "显式传单个 resources 字段不得用默认 cpu=1 覆盖脚本已有值"
+    assert plan.resources["partition"] == "Agent2" and plan.resources["cpu"] == 8
+
+    # 脚本已声明同值 → 与纯脚本预览字节完全一致
+    same_script = "#!/bin/bash\n#SBATCH --partition=Agent2\n#SBATCH --cpus-per-task=8\necho compute > out.txt\n"
+    p_plain = SubmissionPlan.from_script(same_script, cluster="c", workdir="/work/r", config=cfg)
+    p_with_res = SubmissionPlan.from_script(
+        same_script, cluster="c", workdir="/work/r", resources={"partition": "Agent2"}, config=cfg,
+    )
+    assert p_plain.script == p_with_res.script and p_plain.script_sha256 == p_with_res.script_sha256
+
+
+def test_canary_finding_unitless_mem_directive_is_megabytes_per_slurm_spec():
+    """Slurm 规范：#SBATCH --mem=32768（无单位后缀）单位为 MB，不得误读为 32768 GB。"""
+    from runledger.planning import _parse_mem_gb, _resource_spec_from_directives
+
+    assert _parse_mem_gb("32768") == 32.0
+    assert _parse_mem_gb("1024M") == 1.0 and _parse_mem_gb("2G") == 2.0
+    spec = _resource_spec_from_directives({"mem": "16384", "partition": "partCPU"})
+    assert spec.memory_gb == 16.0
+
+
+def test_canary_finding_self_contained_agent_source_supports_python36_syntax(tmp_path):
+    """Python 3.6 语法兼容：自包含远端 agent 源码不得含 3.7+ 语法（future annotations、类型注解求值）或 capture_output/text。"""
+    import ast
+
+    from runledger.remote_agent import _self_contained_source
+
+    src = _self_contained_source()
+    ast.parse(src, feature_version=(3, 6))
+    tree = ast.parse(src)
+    assert not any(
+        isinstance(node, ast.ImportFrom) and node.module == "__future__"
+        for node in ast.walk(tree)
+    ), "自包含脚本不能依赖 Python 3.7+ 的 future annotations"
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef):
+            assert node.returns is None
+            assert all(a.annotation is None for a in node.args.args)
+        if isinstance(node, ast.Call):
+            assert not any(kw.arg in ("capture_output", "text") for kw in node.keywords)
+
+    # 在真实子进程中以独立脚本文件方式运行自包含代码执行 ping（与远端安装后运行方式一致，避开 Windows 32KB 命令行上限）
+    script_file = tmp_path / "standalone_agent.py"
+    script_file.write_text(src, encoding="utf-8", newline="\n")
+    proc = subprocess.run(
+        [sys.executable, "-B", str(script_file)],
+        input=json.dumps({"action": "ping"}),
+        capture_output=True, text=True, encoding="utf-8", timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr
+    payload = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert payload["success"] is True and payload["pong"] is True
+
+
+def test_canary_finding_identity_file_tilde_expanded_and_identities_only(tmp_path, monkeypatch):
+    """配置了 identity_file 时必须展开 ~ 路径并传 IdentitiesOnly=yes（防止 ssh-agent 多密钥试错触发服务器拒绝）。"""
+    from runledger.backends.ssh import SSHBackend
+
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    key = fake_home / ".ssh" / "id_rsa_custom"
+    key.parent.mkdir()
+    key.write_text("dummy-public-test-placeholder-not-a-real-key", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+
+    prof = ClusterConfig("scnet-like", host="h.invalid", user="u", port=65023, identity_file="~/.ssh/id_rsa_custom")
+    assert prof.identity_file == str(key)
+
+    gw = SshDirectBackend(host="h.invalid", user="u", port=65023, identity_file="~/.ssh/id_rsa_custom", strict_host_key=True)
+    argv = gw._ssh_base_argv()
+    assert "-p" in argv and "65023" in argv
+    assert str(key) in argv and "~" not in str(argv)
+    assert "IdentitiesOnly=yes" in argv
+    assert "StrictHostKeyChecking=yes" in argv
+
+    hb = SSHBackend(host="h.invalid", user="u", port=65023, ssh_key="~/.ssh/id_rsa_custom", strict_host_key=True)
+    hcmd = hb._build_ssh_cmd()
+    assert str(key) in hcmd and "IdentitiesOnly=yes" in hcmd
+
+
+def test_resources_and_short_sbatch_flags_keep_plan_metadata_consistent():
+    """外部契约：plan.resources 必须真实反映最终提交脚本指令（含短选项），TOML 默认参数不污染已有脚本。"""
+    from runledger.models import ResourceSpec
+    from runledger.planning import SubmissionPlan
+
+    cfg = Config({"c": ClusterConfig("c", host="c.invalid", mode="ssh")}, default_cluster="c")
+
+    # 短选项 -p / -c 与 ResourceSpec 合并后，plan.resources 必须与脚本实际分区/CPU 一致
+    script = "#!/bin/bash\n#SBATCH -p Agent2\n#SBATCH -c 4\n#SBATCH --qos=urgent\necho hi\n"
+    spec = ResourceSpec(memory_gb=2.0, time_limit_min=60, qos="urgent")
+    plan = SubmissionPlan.from_script(script, cluster="c", workdir="/work/r", resources=spec, config=cfg)
+    assert plan.resources["partition"] == "Agent2", plan.resources
+    assert plan.resources["cpu"] == 4, plan.resources
+    assert plan.resources["qos"] == "urgent", plan.resources
+    directives, _ = split_script(plan.script)
+    opts = parse_sbatch_directives(directives)
+    assert opts.get("p") == "Agent2" and "partition" not in opts
+    assert opts.get("c") == "4" and "cpus-per-task" not in opts
+
+    # TOML 提供 job_script 且未给 [resources]：不得套默认 partCPU 去覆盖/冲突脚本分区
+    plan_toml = SubmissionPlan.from_toml(
+        {
+            "cluster": {"name": "c"},
+            "workdir": "/work/r",
+            "job_script": script,
+        },
+        config=cfg,
+    )
+    assert plan_toml.resources["partition"] == "Agent2", plan_toml.resources
+    assert plan_toml.resources["cpu"] == 4, plan_toml.resources
+
+    # 纯脚本未给 resources 时也正确解析短选项
+    plan_plain = SubmissionPlan.from_script(script, cluster="c", workdir="/work/r", config=cfg)
+    assert plan_plain.resources["partition"] == "Agent2" and plan_plain.resources["cpu"] == 4
+
+
+def test_gpu_gres_and_extra_sbatch_flags_merge_without_duplicates():
+    """外部契约：显式 gres 与 gpu_count 同传不重复写 --gres；裸开关等额外 sbatch 参数反映在 plan.resources 中。"""
+    from runledger.models import ResourceSpec
+    from runledger.planning import SubmissionPlan
+
+    cfg = Config({"c": ClusterConfig("c", host="c.invalid", mode="ssh")}, default_cluster="c")
+    script = "#!/bin/bash\necho compute\n"
+
+    for res in (
+        {"gres": "gpu:a100:2", "gpu_count": 2, "exclusive": True},
+        ResourceSpec(gres="gpu:a100:2", gpu_count=2, partition="partGPU", exclusive=True),
+    ):
+        plan = SubmissionPlan.from_script(script, cluster="c", workdir="/work/r", resources=res, config=cfg)
+        directives, _ = split_script(plan.script)
+        opts = parse_sbatch_directives(directives)
+        assert opts["gres"] == "gpu:a100:2"
+        assert sum("gres" in d for d in directives) == 1, directives
+        assert opts["exclusive"] == ""
+        assert plan.resources["gres"] == "gpu:a100:2"
+        assert plan.resources["exclusive"] is True
+
+    # 安装包装脚本：所有可能从 stdin 读取的子命令必须重定向 </dev/null，保护传给 agent 的 JSON 请求
+    from runledger.remote_agent import remote_agent_wrapper_installer
+    _, wrapper = remote_agent_wrapper_installer()
+    assert ". /etc/profile >/dev/null 2>&1 < /dev/null" in wrapper
+    assert 'exec "$PYBIN" "$AGENT"' in wrapper
