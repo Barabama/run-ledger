@@ -21,12 +21,12 @@
 
 按用户要求，MCP server 已暴露给本机 Magpie 支持 user-wide MCP 配置的**全部 7 个 Agent 客户端**（修改通过官方 `magpie library mcp` CLI 完成，非手改 JSON）：
 
-- **MCP 名称**：`runledger-gml`；`SERVER_NAME = "run-ledger"`，`SERVER_VERSION` 取包版本 `runledger.__version__`（本轮代码合并后为 `0.1.1`；已启动的 MCP 子进程仍在用启动时加载的代码，重启 Agent 会话后即加载 `0.1.1`）。
+- **MCP 名称**：`runledger-gml`；`SERVER_NAME = "run-ledger"`，`SERVER_VERSION` 取包版本 `runledger.__version__`（本轮异源审查整改后迭代为 **`0.1.2`**）。
 - **启动命令**：`C:\ProgramData\miniconda3\python.exe -B -P -m runledger.mcp --allow-write submit,cancel,reconcile`（暴露默认 6 个只读/预览工具 + `rl_submit`、`rl_cancel`、`rl_reconcile` 共 **9 个工具**）。
 - **环境变量**：
-  - `PYTHONPATH = D:\Documents\Projects\RunLedger`
   - `RUNLEDGER_CONFIG_FILE = C:\Users\bar\.runledger\credentials.toml`
-  - 已移除旧的单项目专用 `RUNLEDGER_CONFIG_DIR=...tizr-mh1-hydro...` 与废弃的 `RUNLEDGER_MCP_SSH_HOST` / `RUNLEDGER_MCP_SSH_USER`。
+  - `DO_NOT_TRACK = "1"`
+  - **已去掉 `PYTHONPATH`**：代码通过标准 `pip install --no-deps -e D:\Documents\Projects\RunLedger`（可编辑安装）安装到本机 Python 环境，包元数据与源码 `__version__` 保持同步，不依赖裸 `PYTHONPATH`；同时已移除旧的单项目专用 `RUNLEDGER_CONFIG_DIR` 与废弃的 `RUNLEDGER_MCP_SSH_HOST` / `RUNLEDGER_MCP_SSH_USER`。
 - **暴露范围**：Magpie Library `agents = [claude, codex, copilot, dsh, opencode, trae-cn, zed]`，已执行 `magpie library sync` 同步到各 Agent 配置文件，所有配置文件中均已清除 `delivery_submit`。
 - **直连路由**：已执行 `magpie library mcp router runledger-gml direct`（`hub: "direct"`），使 Codex 等客户端**直接以 stdio 启动新命令**，绕开 Magpie 常驻 GUI 进程缓存的旧 router 命令快照（旧缓存中仍是废弃的 `--allow-write delivery_submit`）。
 - **写能力安全保证**：`rl_submit` 与 `rl_cancel` 在 MCP 服务端强制 `enforce_approval=True`，只接受 `rl_preview_submit` / `rl_preview_cancel` 返回的 `approval_digest`（绑定目标 `target_key` 与计划快照，预览后不可篡改；默认 24 小时过期；SQLite `approval_grants` 原子一次消费，重放幂等返回原 attempt 不重复提交）；`rl_reconcile` 只融合队列/回执/`sacct` 证据并写回账本，绝不调用 `sbatch`。
@@ -173,3 +173,37 @@ python -m pytest --ignore=tests/test_canary.py -m 'not integration and not canar
 3. **无 `sacct` 集群的 `MinJobAge` 短清理窗口**：`429pro` 与 `B5070` 无 accounting，队列记录保留时间短。作业结束离开 `squeue` 后主要依赖共享盘上的 `receipt.exited.json` 判定完成与退出码；这也进一步要求 `workdir` 必须在共享盘，且调用方在收到未决状态后及时 `reconcile`。
 4. **Magpie 旧会话重启提醒**：虽然 Magpie Library 与各 Agent 配置文件已全部更新并通过 `hub: "direct"` 生效，但**已启动的旧 Agent 会话**仍缓存着启动时的工具列表/stdio 连接。要让 `runledger-gml` 的 9 个新工具与全局 `credentials.toml` 在会话内生效，请重启对应 Agent 会话（不要指望运行中的旧会话自动热更新 MCP 工具定义）。
 5. **scnet 私钥到期维护**：本机 `~/.ssh/id_rsa_scnet` 对应平台密钥有效期至 **2027-03-26**。建议提前在到期前 1–2 周在 scnet 平台续期并重新下载替换，替换后重新执行 `icacls` 收紧权限，避免到期后所有免交互任务突然报 `Permission denied (publickey)`。
+
+
+## 6. 异源模型独立审查与 0.1.2 通用回流（2026-12-26）
+
+重启会话后用户要求验证新 MCP 工具与全局配置是否生效，并邀请不同源模型独立审查，重点从“其他用户和全新环境”视角审查硬编码（私有服务器 `429pro`/`B5070`/`fznet` 不应绑架包默认假设；公共平台 `scnet` 可保留）。
+
+### 6.1 MCP 与全局配置生效核验（含一个关键进程托管细节）
+
+- 重启对话后，工具列表确认为 **9 个工具**（`rl_list`/`rl_status`/`rl_show_intent`/`rl_doctor`/`rl_preview_submit`/`rl_preview_cancel`/`rl_submit`/`rl_cancel`/`rl_reconcile`），`rl_doctor` 读取的配置文件为全局 `~/.runledger/credentials.toml`。
+- **发现宿主进程复用现象**：当前会话 `rl_doctor` 返回的 `process_loaded.service_pid` 为 `22412`（创建于 19:30:25），其父进程是 **19:30:24 启动的 Codex `app-server`（PID 42752）**，因此该会话连到的 MCP 子进程内存代码仍是 `0.1.0`。在 Orca 界面里“重开会话”不会杀掉已有 Codex `app-server`，故其托管的 MCP 子进程不会重启。
+- **独立全新进程核验通过**：按 Magpie 配置完全相同的新命令（不带 PYTHONPATH）在干净 venv/新 stdio 子进程中启动，`serverInfo.version = "0.1.2"`、`rl_doctor` 的 `package_version = "0.1.2"`、读取 `~/.runledger/credentials.toml`、工具数 9 个。Magpie `runledger-gml` 已设 `hub: "direct"`，所有 7 个支持 user-wide MCP 的客户端配置文件（`.claude.json`、`~/.codex/config.toml`、opencode.json、copilot mcp-config.json、Trae CN mcp.json、Zed settings.json、dsh 三份 cordis.patch.yml）均已确认是 stdio 直连新参数，无 `delivery_submit`、无 `PYTHONPATH` 残留。
+
+### 6.2 三位异源审查员结论与处置对照
+
+审查员分别为 **Anthropic Claude Sonnet 5.5**（新用户可移植性与硬编码）、**OpenAI GPT-6.3 Astra**（MCP/CLI 契约与审批安全）、**智谱 GLM-5.3-Flash**（新用户上手体验、文档与测试硬编码）。全部只读、未触碰真实集群与真实账本。
+
+| 审查来源 | 发现的问题（严重度） | 处置与验证 |
+|---|---|---|
+| GPT + 主控实测 | **P0**：`rl_preview_submit` 的 `resources_summary` 参数仅原样回显字符串、完全不写入 `#SBATCH`，传 `time=5m` 结果 `time_limit_min` 仍为 `60` | **已修**：MCP 新增结构化 `resources` 参数（说明文档明确字段与单位）透传给 `RunService.preview_submit(resources=...)` 合并写入最终脚本；旧 `resources_summary` 兼容解析明确的 `key=value` 写法并附废弃警告，无法解析时立即返回 `invalid_resources_summary` 错误，绝不静默忽略。 |
+| Claude + GPT + 主控 | **P0**：零配置 `DEFAULT_CLUSTERS` 硬编码私有主机 `"429pro"`，新用户无配置直接跑 `doctor` 会默认发起 `ssh 429pro`（在作者机器上即连私有 IP）；`runledger doctor --cluster <不存在>` 还会因 KeyError 崩溃 | **已修**：`DEFAULT_CLUSTERS = {}`；无配置时返回 `ok=false` 和明确配置路径指引（CLI 退出码 4），绝不发起任何外部命令；`runledger config init` 写入全注释模板（通用集群 + scnet 公开平台占位示例）；修复 CLI `doctor` 错误分支 KeyError。 |
+| Claude | **P0/P1**：`ResourceSpec` 默认 `partition="partCPU"` 是私有集群专属分区名，换个叫 `compute`/`normal` 的集群会默认生成错误 `--partition` | **已修**：新接口 `ResourceSpec.partition` 默认改为 `""`（省略 `--partition`，使用 Slurm 自身默认分区），`None` 亦归一化为 `""`。同时新增通用 profile 字段 `default_partition` 与 `account`（如本机 scnet 配 `default_partition = "Agent2"`），当脚本与显式 `resources` 均未写分区时自动补齐。按 Q5 承诺，`SlurmConfig`/`get_cpu_config()` 等已废弃旧 API 保留 `partCPU` 默认并带 `DeprecationWarning` 到 `0.2.x`。 |
+| GPT | **P1**：MCP 9 个工具只捕获 `RunServiceError`，底层 `OSError`/超时等未预期异常会裸抛到 MCP 协议层（触发 `is_error=True` 或无友好 JSON） | **已修**：MCP 工具统一通过 `_exception_json` 兜底，业务错误保持原错误码，意外异常转为 `{"success": false, "error": "internal_error", "message": ...}` JSON，绝不向 MCP 客户端泄漏 traceback。 |
+| GPT | **P2**：跨集群传错 `approval_digest` 时错误提示误导为“配置已变化”，或与找不到凭据混淆 | **已修**：`_find_grant` 只读探测已存在账本，跨集群传错明确返回 `approval_cluster_mismatch`（含 `expected_cluster` 和 `requested_cluster`）；`doctor` 计算路径不再实例化 Ledger 从而在磁盘创建空 `ledger.db`。 |
+| GPT | CLI `submit` 不能方便地传分区/时间等覆盖参数 | **已修**：CLI `submit` 新增 `--partition`、`--account`、`--time`、`--cpus`、`--mem-gb`（复用 `RunService.build_plan` 纯本地编译，dry-run 零磁盘写入；`--yes` 走同一计划执行）。同时修复 `_parse_time_min` 不支持 Slurm 标准 `HH:MM`（如 `02:00`）的问题，兼容 `30m`/`2h`/`D-HH:MM:SS`。 |
+| GLM + Claude + GPT | **P0/P1**：README 主路径直接展示私有服务器 IP/用户名/个人 NFS 路径、`C:\ProgramData\miniconda3\python.exe` + `PYTHONPATH=D:\...` 的 Magpie 路径，scnet 个人密钥到期日；`examples/submit_spec.toml`、`examples/fingerprint.py` 硬编码 `429pro`、`partCPU`、`/nfs_hdd/...` | **已修**：README 主路径改为通用占位符示例 + scnet 公开平台示例（用户名占位符 `your_scnet_account`，不含个人密钥到期日期）+ 平台无关的 MCP client 配置（说明本机特定配置仅在运维记录中存档，不供新用户照搬）。私有服务器实测信息集中在 `docs/development/canary-rollout.md` 作为交付档案保留。示例文件改为中性占位（`my-hpc`、`compute`、`/scratch/your_user/...`）。源码 docstring 与 `__author__` 改为通用描述（`Run Ledger contributors`）。`.gitignore` 新增 `credentials.toml`、`.runledger/` 和常见私钥文件名模式。 |
+| GLM | **P1**：Canary 测试只能测写死的 4 个私有集群名，外部用户要测自己的集群必须改源码 | **已修**：新增通用测试用例 `test_canary_v010_generic_profile`（配合 `RUNLEDGER_CANARY_GENERIC_PROFILE=<你的profile>` 和同名 `--canary-target` 双重授权运行，默认严格 skip，不破坏原 12 项门禁断言）。 |
+| Claude | 称“本机 SQLite 账本目录未按集群隔离、多集群会写同一个 `ledger.db`” | **核验为误报**：`_default_ledger_path(cluster)` 已按 `~/.runledger/clusters/<cluster>/ledger.db` 按集群隔离（实测 `rl_doctor` 输出证实），未做无必要改动。 |
+
+### 6.3 0.1.2 验证记录
+
+- 新增外部行为测试文件 `tests/test_portability_and_contract.py`（8 个用例，全部离线隔离，断言零 SSH 调用、stdout JSON、退出码、最终脚本字节和调度器行为）。
+- Windows 全量离线套件（含 `mcp 2.3.0`）：全部通过（见交接摘要最终精确计数）。
+- WSL Ubuntu 24.04 无 `mcp` 环境：POSIX 本地 shim 测试全部实际运行通过，`mcp` 相关用例按预期 `importorskip` 跳过。
+- 干净 venv 安装本地构建的 `run_ledger-0.1.2-py3-none-any.whl`（不带 `PYTHONPATH`）验证：包导入自 `venv/Lib/site-packages`、`__version__` 与 `metadata.version` 均为 `0.1.2`、`python -m runledger.mcp --version` 正常返回 `run-ledger-mcp 0.1.2`、MCP stdio 握手返回 9 工具且 `rl_preview_submit` 传 `resources={"time_limit_min": "30m"}` 与 scnet profile `default_partition="Agent2"` 正确生成 `#SBATCH --partition=Agent2` 和 `#SBATCH --time=30`。

@@ -54,7 +54,7 @@
 | 模块 | 职责 | 关键边界/接口 |
 |---|---|---|
 | `models.py` | `ResourceSpec`（含 `gpu_type`、`gres` 及 `extra_kwargs`）、`Intent`、`Artifact`、`Attempt`、`AttemptState`、`ArtifactValidationState`、`JobRecord`、`SubmissionResult`、`ReconciliationResult`、`SlurmConfig` | `Intent.__post_init__` 用 `posixpath.normpath` 规范化 POSIX `workdir` 并强制 `PurePosixPath.is_absolute()`；`intent_key()` 只哈希 `{command, workdir, input_manifest}`（canonical JSON 的 SHA-256 前 16 位），不含 `resources`、`expected_artifacts`；`job_id` 统一按字符串处理 |
-| `config.py` | `ClusterConfig`、`Config`、`init_config`、路径解析 | `VALID_MODES = ("ssh", "helper", "local")`（`auto` 未实现选路，已从合法值中移除，避免“配置能写、运行必挂”的假口子）；`DEFAULT_APPROVAL_TTL_SEC = 86400.0`；`identity_file` 统一做 `os.path.normpath(os.path.expanduser(...))`；旧 `controlled=True` 字段兼容映射（若为 `True` 且 `mode="ssh"` 则把 `mode` 升级为 `helper`） |
+| `config.py` | `ClusterConfig`、`Config`、`init_config`、路径解析 | `VALID_MODES = ("ssh", "helper", "local")`（`auto` 未实现选路，已从合法值中移除，避免“配置能写、运行必挂”的假口子）；`DEFAULT_APPROVAL_TTL_SEC = 86400.0`；`identity_file` 统一做 `os.path.normpath(os.path.expanduser(...))`；旧 `controlled=True` 字段兼容映射（若为 `True` 且 `mode="ssh"` 则把 `mode` 升级为 `helper`） | 默认 `DEFAULT_CLUSTERS = {}` 不预置任何私有主机**：无配置文件时集群列表为空，`doctor`/查询给出配置指引而不发起任何 SSH；`runledger config init` 写入含通用集群与公开平台 scnet 示例的注释模板；新增可选 profile 字段 `default_partition` 与 `account`。**
 | `planning.py` | `SubmissionPlan` 不可变 dataclass；`from_script` / `from_intent` / `from_toml`；`target_key_for`；`_merge_resources_into_script`；`_parse_mem_gb` | 编译阶段零网络、零账本写入、零 attempt 创建；预览即调用 `wrap_script`；校验 `workdir` 与 `--chdir` 一致、`allowed_workdir_root` 限制；显式传入的 `resources`（dict 只取显式键，`ResourceSpec` 取非默认值与已设可选字段）实际合并进最终 `#SBATCH` 指令（缺失补齐、冲突抛 `PlanError`、一致时脚本字节零差异）；`_parse_mem_gb` 按 Slurm 规范将无单位后缀 `--mem` 解释为 MB |
 | `receipts.py` | `split_script`、`parse_sbatch_directives`、`wrap_script`、`build_receipt_block`、`validate_receipt_payload` | 统一 CRLF/CR→LF 规范化；包装后的最终脚本在预览与提交间字节一致；回执经临时文件 + `mv -f` 原子落盘 |
 | `ledger.py` | `SlurmJobManagerLedger`（SQLite）、`approval_grants`、状态历史 | `claim_with_approval` 用 `BEGIN IMMEDIATE` 单事务完成审批校验/消费与 Intent 幂等认领；`update_observation` 防迟到覆盖与 job_id 冲突；`is_network_like`（`/nfs`、`/mnt`、`//`、UNC 路径或 `RUNLEDGER_SQLITE_OPTIONS` 含 `journal_mode=delete`）自动使用 `journal_mode=DELETE` 而非 WAL，缓解 NFS 上跨主机 WAL 共享内存索引风险 |
@@ -80,7 +80,8 @@
    - `cluster` 默认要求显式给出（`require_explicit_cluster=True`，`from_toml` 可通过规格中的 `cluster` 或 `default` 满足），避免误投默认集群；
    - `resources` 未传时从脚本 `#SBATCH` 指令解析（`cpus-per-task`→`cpu`、`mem`→`memory_gb`、`time`→`time_limit_min`、`partition`、`account`、`qos`、`job-name`、`nodelist`、`gres`）；传入 `resources` 时由 `_merge_resources_into_script` **把显式资源写进最终脚本字节**，确保 `plan.resources` 与提交给 `sbatch` 的 `#SBATCH` 指令一致：
      - `dict`/`Mapping` 只合并显式给出的键（不会以默认 `cpu=1` 覆盖脚本原有 `--cpus-per-task=8`），合并后 `resource_spec` 从最终脚本指令重新解析；
-     - `ResourceSpec` 合并非默认值（`cpu != 1`、`memory_gb != 2.0`、`time_limit_min != 60`、`partition != "partCPU"`、`gpu_count` 非零）与已设置可选字段（`nodelist`/`account`/`qos`/`job_name`/`gres`/`gpu_type`/`extra_kwargs`），默认值且脚本已声明时以脚本为准（避免默认 `partCPU` 误伤无默认分区集群）；
+      - `ResourceSpec` 合并非默认值（`cpu != 1`、`memory_gb != 2.0`、`time_limit_min != 60`、`partition` 非空、`gpu_count` 非零）与已设置可选字段（`nodelist`/`account`/`qos`/`job_name`/`gres`/`gpu_type`/`extra_kwargs`），默认值且脚本已声明时以脚本为准；`ResourceSpec` 的 `partition` 默认值为 `""`（不输出 `--partition`，由 Slurm 使用集群默认分区），不绑定任何特定集群的分区名（旧兼容类 `SlurmConfig` 保留 `partCPU` 默认并带 `0.2.x` 废弃警告）；
+      - 若脚本与显式 `resources` 均未声明 `partition` / `account`，而目标集群 profile 配置了 `default_partition` / `account`，则自动补齐到 `#SBATCH` 指令（优先级：脚本显式指令 = 显式 `resources` > profile 默认 > Slurm 默认分区）；
      - 脚本未声明的选项追加对应 `#SBATCH --key=value`；与脚本已声明值冲突（`memory_gb` 与 `time_limit_min` 先归一化后比较）抛 `PlanError`，不静默改写；指令无变化时直接返回原始 `job_script` 字节；
      - `_parse_mem_gb` 遵循 Slurm 单位规则：`--mem` **不带单位后缀时为 MB**（`factor = 1/1024`，如 `--mem=32768` = 32 GiB，与 `ResourceSpec.to_sbatch_flags()` 的 `--mem={GiB*1024}` 一致），`K`/`M`/`G`/`T` 分别为 `1/(1024*1024)` / `1/1024` / `1` / `1024`；
    - 未显式传非空 `command` 时，`identity_scope = "script"`，幂等范围按“最终提交脚本字节 SHA-256 + workdir”；显式传入非空 `command` 时 `identity_scope = "command"`，幂等范围按逻辑 `Intent(command, workdir, input_manifest)`。
@@ -328,17 +329,17 @@ exit $_rl_rc
 
 远端 agent 读取退出回执（`<workdir>/.runledger/<attempt_id>/receipt.*.json`）与产物（`artifacts` action 的 `workdir` glob）时，访问的是**执行该次 SSH 连接的登录节点本地视图**；而回执与产物是由 **Slurm 计算节点**上的作业 wrapper 写入的。这带来一个必须显式理解的存储拓扑约束：
 
-- **跨节点共享文件系统**（如 NFS / Lustre）：若 `workdir` 位于共享盘（例如 `429pro` 的 `/nfs_hdd`、`B5070` 的 `/nfs_ssd` 与 `/workspace`、`scnet` 的 `$HOME=/public/home/...`、`fznet` 的 `$HOME=/public1/home/...`），计算节点写入的回执和产物在登录节点立即可见，`reconcile` 和 `validate` 能正常读取。同理，`~/.cache/runledger/` 缓存在多登录节点共享 `$HOME`（scnet）下对后续轮询到的任意登录节点都有效；而在 `$HOME` 不共享的集群上，内容寻址安装会对每台登录节点各自幂等缓存一次（文件名相同则 `mv -f` 覆盖，内容一致无副作用）。
-- **登录节点/计算节点本地盘**：若 `workdir` 放在节点本地盘（如 `429pro` 的 `/home`、`B5070` 的 `/home`、或 `scnet` 的 `/tmp`——多登录节点间 `/tmp` 互不共享）：
+- **跨节点共享文件系统**（如共享 NFS / Lustre / GPFS）：若 `workdir` 位于跨节点共享盘（例如许多 HPC 上为共享的 `/home`、或 `/nfs`、`/scratch` 等共享挂载点，如 scnet 的 `$HOME=/public/home/...`），计算节点写入的回执和产物在登录节点立即可见，`reconcile` 和 `validate` 能正常读取。同理，`~/.cache/runledger/` 缓存在多登录节点共享 `$HOME`（如 scnet）下对后续轮询到的任意登录节点都有效；而在 `$HOME` 不共享的集群上，内容寻址安装会对每台登录节点各自幂等缓存一次（文件名相同则 `mv -f` 覆盖，内容一致无副作用）。
+- **登录节点/计算节点本地盘**：若 `workdir` 放在节点本地盘（例如**未做 NFS 共享挂载**的某些私有集群 `/home`、或各登录节点互不共享的 `/tmp`）：
   - 提交预检（`workdir` 存在且可写）与 `sbatch` 在提交时所在的登录节点上检查通过，作业可以成功进入队列甚至 `COMPLETED`；
   - 但计算节点写的 `.runledger/.../receipt.exited.json` 落在**计算节点自己的本地盘**上，提交登录节点上**看不到回执**；产物同样可能在登录节点侧不可见；
-  - 若作业离开 `squeue`（例如 `429pro`/`B5070` 的 `MinJobAge` 较短，队列记录很快被清理）且无 `sacct` accounting 或无可见退出回执，`reconcile` 按第 5.3 节规则将账本如实置为 `NEEDS_RECONCILE` 或保持 `SUBMISSION_UNKNOWN`（`needs_reconcile=True`），**绝不谎报成功，也绝不报成 `NOT_SUBMITTED` 诱导重投**；`status` 也仍会如实展示 `live_slurm_state` 与未决账本状态。
-  - **RunLedger 账本（本机 SQLite + 远端回执）不能替代共享文件系统**。使用上必须把业务 `workdir` 放在共享存储目录中；为防止误把作业提交到 `/home` 等本地盘，应在 profile 中配置 `allowed_workdir_root` 指向共享根目录（如 `429pro` 设 `allowed_workdir_root = "/nfs_hdd"`、`B5070` 设 `"/nfs_ssd"`），由 `planning._resolve_workdir` 在编译/预览阶段强制拒绝越界 `workdir`（抛 `PlanError` / CLI 退出码 4）。
+  - 若作业离开 `squeue`（例如某些集群 `MinJobAge` 配置较短，队列记录很快被清理）且无 `sacct` accounting 或无可见退出回执，`reconcile` 按第 5.3 节规则将账本如实置为 `NEEDS_RECONCILE` 或保持 `SUBMISSION_UNKNOWN`（`needs_reconcile=True`），**绝不谎报成功，也绝不报成 `NOT_SUBMITTED` 诱导重投**；`status` 也仍会如实展示 `live_slurm_state` 与未决账本状态。
+  - **RunLedger 账本（本机 SQLite + 远端回执）不能替代共享文件系统**。使用上必须把业务 `workdir` 放在共享存储目录中；为防止误把作业提交到节点本地盘，应在 profile 中配置 `allowed_workdir_root` 指向共享根目录（例如 `"/nfs"` 或 `"/scratch"`），由 `planning._resolve_workdir` 在编译/预览阶段强制拒绝越界 `workdir`（抛 `PlanError` / CLI 退出码 4）。
 
 ## 8. 打包、版本与入口一致性
 
-- 包名 `run-ledger`、导入包 `runledger`，`pyproject.toml` 当前版本为 `0.1.1`，`requires-python = ">=3.11"`，`dependencies = []`，extras：`dev = ["pytest>=7.0", "pytest-cov>=4.0"]`，`mcp = ["mcp>=2.3,<3"]`。
-- 代码中版本号以 `runledger/__init__.py` 的 `__version__`（当前 `"0.1.1"`，测试强制断言与 `pyproject.toml` 一致）为单一权威来源：`service._package_version()`、`cli._package_version()` 与 `mcp/server.py` 的 `SERVER_VERSION` 均引用它。这样即使机器上存在旧版本的包安装元数据残留，刚拉取或覆盖部署的新源码也不会在 `--version`/`doctor` 中谎报旧版本号。
+- 包名 `run-ledger`、导入包 `runledger`，`pyproject.toml` 当前版本为 `0.1.2`，`requires-python = ">=3.11"`，`dependencies = []`，extras：`dev = ["pytest>=7.0", "pytest-cov>=4.0"]`，`mcp = ["mcp>=2.3,<3"]`。
+- 代码中版本号以 `runledger/__init__.py` 的 `__version__`（当前 `"0.1.2"`，测试强制断言与 `pyproject.toml` 一致）为单一权威来源：`service._package_version()`、`cli._package_version()` 与 `mcp/server.py` 的 `SERVER_VERSION` 均引用它。这样即使机器上存在旧版本的包安装元数据残留，刚拉取或覆盖部署的新源码也不会在 `--version`/`doctor` 中谎报旧版本号。
 - console scripts：`runledger = "runledger.cli:main"`、`runledger-helper = "runledger.helper:main"`、`runledger-mcp = "runledger.mcp.server:main"`。`python -m runledger.mcp` 由 `runledger/mcp/__main__.py` 调 `main()`；`runledger` 包根目录**没有** `__main__.py`，因此不要写 `python -m runledger` 作为 CLI 启动方式。
 
 ## 9. 兼容与废弃政策（0.1.x vs 0.2.x）
