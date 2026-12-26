@@ -60,8 +60,8 @@ def main(argv: list[str] | None = None) -> int:
 
     preview_kwargs: dict = {}
     try:
-        # 优先使用 --cluster，其次使用配置中的 default；若均未设置则回退到首个已配置集群。
-        cluster_name = args.cluster or svc.config().get_cluster(None, require_explicit=False).name
+        # 优先使用 --cluster，其次使用配置中的 default；多集群未设 default 时要求显式指定，避免误投。
+        cluster_name = args.cluster or svc.config().get_cluster(None, require_explicit=True).name
         preview_kwargs["cluster"] = cluster_name
     except Exception as exc:
         print(f"集群配置解析失败: {exc}", file=sys.stderr)

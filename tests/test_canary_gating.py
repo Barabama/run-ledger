@@ -27,7 +27,14 @@ import pytest
 def test_canary_gating(repo_root, tmp_path, options, exit_code, summary):
     env = dict(
         os.environ, PYTEST_ADDOPTS="", PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
-        RUNLEDGER_CONFIG_DIR=str(tmp_path), PYTHONPATH=str(repo_root),
+        RUNLEDGER_CONFIG_DIR=str(tmp_path), RUNLEDGER_CONFIG_FILE=str(tmp_path / "credentials.toml"),
+        PYTHONPATH=str(repo_root),
+    )
+    # 本测试只检验 --canary / --canary-target 门控钩子（SSH 已全部 monkeypatch 拦截）；
+    # 显式在临时配置中声明测试目标，不依赖包内预置任何私有集群默认。
+    (tmp_path / "credentials.toml").write_text(
+        '[clusters.429pro]\nhost = "429pro.test.invalid"\n',
+        encoding="utf-8",
     )
     result = subprocess.run(
         [sys.executable, __file__, *options], cwd=repo_root, env=env,

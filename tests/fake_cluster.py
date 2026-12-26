@@ -118,7 +118,7 @@ def run_remote_cmd(cmd, timeout=15, **kwargs):
         prog = prog.rsplit(".", 1)[0]
     state_dir_local = Path(os.environ["RL_FAKE_CLUSTER_DIR"])
     if prog == "sacct":
-        # 模拟集群未启用 accounting（与 429pro 一致）
+        # 模拟未启用 accounting 的集群
         sys.stderr.write("Slurm accounting storage is disabled\n")
         return subprocess.CompletedProcess(cmd, 1, "", "Slurm accounting storage is disabled")
     if prog in ("sbatch", "squeue", "scancel"):

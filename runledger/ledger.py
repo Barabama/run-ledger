@@ -2,7 +2,7 @@
 SlurmJobManagerLedger: 分布式作业账本
 
 架构：
-- 429pro 上运行 runledger-helper（本模块）
+- 远端 Slurm 节点 上运行 runledger-helper（本模块）
 - Windows 通过 SSH 调用 helper，传入/接收 JSON
 - Helper 管理 SQLite 账本和 Slurm 交互
 - 所有写操作在本地执行；读操作支持缓存
@@ -10,7 +10,7 @@ SlurmJobManagerLedger: 分布式作业账本
 关键设计：
 1. 事务性：attempt token 分配和 SQLite 提交先于 sbatch
 2. 对账：MinJobAge 300s 不保证恢复；relies on comment + token 唯一性
-3. 多 Agent 安全：单一 SQLite writer（429pro），fcntl 锁（POSIX）或 Windows ssh 串行化
+3. 多 Agent 安全：单一 SQLite writer（远端 Slurm 节点），fcntl 锁（POSIX）或 Windows ssh 串行化
 4. 日志和回执：Slurm comment 用于 Job ID 查询；脚本内 receipt 文件用于执行证据
 """
 
@@ -43,7 +43,7 @@ from .models import (
 from .backends.local import LocalBackend
 from .errors import SbatchRejected, SbatchOutcomeUnknown
 
-try:  # POSIX 文件锁（429pro）
+try:  # POSIX 文件锁（远端 Slurm 节点）
     import fcntl  # type: ignore
 except ImportError:  # pragma: no cover - Windows
     fcntl = None
@@ -81,8 +81,8 @@ def _warn_deprecated(name: str) -> None:
 
     warnings.warn(f"{name} {_DEPRECATION_HINT}", DeprecationWarning, stacklevel=3)
 
-# 429pro 上 $HOME=/nfs_hdd/2025/gaominliang，因此默认路径即
-# /nfs_hdd/2025/gaominliang/.runledger/ledger.db（NFS 上）。
+# 远端 Slurm 节点 上 $HOME=<共享家目录>，因此默认路径即
+# <共享家目录>/.runledger/ledger.db（NFS 上）。
 DEFAULT_DB_PATH = Path.home() / ".runledger" / "ledger.db"
 
 _LOCK_POLL_INTERVAL = 0.05
@@ -273,7 +273,7 @@ def _get_db_connection(db_path, lock_timeout: float = 30.0, immediate: bool = Fa
     """
     SQLite 连接管理器：文件锁 + 事务边界 + 确保关闭。
 
-    429pro 上账本位于 NFS，SQLite 的字节范围锁在 NFS 上并不可靠，
+    远端 Slurm 节点 上账本位于 NFS，SQLite 的字节范围锁在 NFS 上并不可靠，
     因此另开一个 sidecar ``<db>.lock`` 文件，用 ``fcntl.flock``（POSIX）
     或 ``msvcrt.locking``（Windows）做进程间排他。``BEGIN IMMEDIATE``
     保证写事务开始即拿 SQLite 写锁，避免升级死锁。
@@ -320,8 +320,8 @@ class SlurmJobManagerLedger:
 
         Args:
             db_path: SQLite 数据库文件路径；None 时用
-                ``~/.runledger/ledger.db``（429pro 上即
-                ``/nfs_hdd/2025/gaominliang/.runledger/ledger.db``）
+                ``~/.runledger/ledger.db``（远端 Slurm 节点 上即
+                ``<共享家目录>/.runledger/ledger.db``）
             backend: Slurm 后端（默认创建 LocalBackend）
             legacy_ledger_path: 显式指定要导入的旧 ht-vasp JSON Ledger 路径
             auto_import_legacy: 是否扫描默认位置导入旧账本（默认 False；0.1.0 起不再隐式写库）

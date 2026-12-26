@@ -284,7 +284,7 @@ class ResourceSpec:
     Example::
 
         spec = ResourceSpec(cpu=4, memory_gb=16, time_limit_min=120,
-                            partition="partCPU", job_name="demo-qe",
+                            partition="compute", job_name="demo-qe",
                             constraint="gpu40")
         spec.to_sbatch_flags()
         spec.to_toml()
@@ -294,7 +294,7 @@ class ResourceSpec:
     memory_gb: float = 2.0
     gpu_count: int = 0
     time_limit_min: int = 60
-    partition: str = "partCPU"
+    partition: str = ""
     nodelist: Optional[str] = None
     account: Optional[str] = None
     qos: Optional[str] = None
@@ -307,7 +307,7 @@ class ResourceSpec:
         memory_gb: float = 2.0,
         gpu_count: int = 0,
         time_limit_min: int = 60,
-        partition: str = "partCPU",
+        partition: str = "",
         nodelist: Optional[str] = None,
         account: Optional[str] = None,
         qos: Optional[str] = None,
@@ -326,7 +326,8 @@ class ResourceSpec:
             gpu_count: GPU 数量；未显式给出 ``gres`` 时生成
                 ``--gres=gpu:{n}``（或指定 ``gpu_type`` 时为 ``gpu:<type>:<n>``）。
             time_limit_min: 时间限制（分钟）。
-            partition: Slurm 分区名。
+            partition: Slurm 分区名；默认 ``""`` 表示不指定分区（使用集群自身默认分区），
+                也可在集群 profile 中配置默认分区或显式传入。
             nodelist: 指定节点（逗号分隔；``None`` 表示任意节点）。
             account: 账户名。
             qos: QoS 名称。
@@ -341,7 +342,8 @@ class ResourceSpec:
         self.memory_gb = float(memory_gb)
         self.gpu_count = int(gpu_count)
         self.time_limit_min = int(time_limit_min)
-        self.partition = str(partition)
+        # None 或空字符串均表示“不指定分区”，由 Slurm 使用集群默认分区（不硬编码私有分区名）
+        self.partition = "" if partition is None else str(partition)
         self.nodelist = nodelist
         self.account = account
         self.qos = qos
@@ -497,8 +499,9 @@ class ResourceSpec:
             f"--cpus-per-task={self.cpu}",
             f"--mem={int(self.memory_gb * 1024)}",  # Slurm 使用 MB
             f"--time={self.time_limit_min}",
-            f"--partition={self.partition}",
         ]
+        if self.partition:
+            flags.append(f"--partition={self.partition}")
 
         if self.nodelist:
             flags.append(f"--nodelist={self.nodelist}")
@@ -633,7 +636,7 @@ class Intent:
 
         * ``command`` and ``workdir`` must be non-blank.
         * ``workdir`` is judged with **remote POSIX semantics**
-          (:class:`pathlib.PurePosixPath`) - ``/nfs_hdd/...`` is absolute on
+           (:class:`pathlib.PurePosixPath`) - ``/home/user/...`` is absolute on
           the cluster even when the client runs on Windows.
         * ``input_manifest`` must be a mapping; a ``None`` value becomes ``{}``.
         * Artifact dictionaries (e.g. loaded from TOML) are upgraded to
@@ -645,7 +648,7 @@ class Intent:
             raise ValueError("workdir 不能为空")
 
         # 工作目录属于远端 Slurm 集群，一律按 POSIX 语义判定
-        # （Windows 控制端的 WindowsPath 会把 /nfs_hdd/... 误判为相对路径）
+        # （Windows 控制端的 WindowsPath 会把 /home/... 误判为相对路径，因此统一用 PurePosixPath）
         if not PurePosixPath(self.workdir).is_absolute():
             raise ValueError(f"workdir 必须是绝对路径：{self.workdir}")
         self.workdir = posixpath.normpath(self.workdir)

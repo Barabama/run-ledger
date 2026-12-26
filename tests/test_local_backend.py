@@ -16,7 +16,7 @@
       pytest tests/test_local_backend.py -q          # Windows：纯函数层
       wsl python3 -m pytest tests/test_local_backend.py -q   # POSIX 子进程层
 
-所有这些都只依赖 **垫片**，不接触真实 Slurm；真实集群行为仍需在 429pro
+所有这些都只依赖 **垫片**，不接触真实 Slurm；真实集群行为仍需在真实 Slurm 集群
 上用 ``SSHBackend`` 或本机 Slurm 验证。
 """
 

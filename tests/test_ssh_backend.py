@@ -71,7 +71,7 @@ def runner(monkeypatch):
 
 @pytest.fixture
 def ssh_backend():
-    return SSHBackend(host="429pro", user="mcmf429")
+    return SSHBackend(host="hpc.example.edu", user="researcher")
 
 
 @pytest.fixture
@@ -100,7 +100,7 @@ def test_submit_sends_script_token_and_ssh_options(ssh_backend, runner):
     cmd = runner.calls[0]["cmd"]
     assert cmd[0] == "ssh"
     assert "BatchMode=yes" in cmd
-    assert cmd[-2] == "mcmf429@429pro"
+    assert cmd[-2] == "researcher@hpc.example.edu"
     assert runner.calls[0]["timeout"] == ssh_backend.submit_timeout_sec
 
 
@@ -309,7 +309,7 @@ def test_ssh_config_and_option_injection_guard():
     with pytest.raises(TypeError):
         SSHBackend(ssh_config=123)
     with pytest.raises(ValueError):
-        SSHBackend(host="429pro", port=70000)
+        SSHBackend(host="hpc.example.edu", port=70000)
     with pytest.raises(ValueError):
         SSHBackend()
 
@@ -321,7 +321,7 @@ def test_ssh_command_argv_has_no_shell(ssh_backend, runner):
     cmd = runner.calls[0]["cmd"]
     assert isinstance(cmd, list)
     assert all(isinstance(part, str) for part in cmd)
-    assert "mcmf429@429pro" in cmd
+    assert "researcher@hpc.example.edu" in cmd
 
 
 def test_attempt_id_for_token_is_stable():

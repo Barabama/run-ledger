@@ -8,11 +8,13 @@ from runledger.config import ClusterConfig, Config, ConfigError
 
 
 def test_new_profiles_use_helper_json_without_rewriting_existing_paths(tmp_path):
+    # 默认无预置私有主机（不泄露/不绑定作者环境）
+    assert Config.from_defaults().list_clusters() == []
+    cfg = Config({"example-hpc": ClusterConfig("example-hpc", host="login.example.edu", ledger_path="~/.runledger/helper_ledger.json")})
     config_path = tmp_path / "credentials.toml"
-    Config.from_defaults().save(config_path)
+    cfg.save(config_path)
     generated = Config.load(config_path)
-    for profile in generated.clusters.values():
-        assert PurePosixPath(profile.ledger_path).name == "helper_ledger.json"
+    assert PurePosixPath(generated.get_cluster("example-hpc").ledger_path).name == "helper_ledger.json"
 
     original = '[clusters.old]\nhost = "offline"\nledger_path = "/data/ledger.db"\n'
     config_path.write_text(original, encoding="utf-8")

@@ -34,20 +34,36 @@ def _resolve_config_file() -> Path:
 DEFAULT_CONFIG_DIR = Path("~/.runledger")
 DEFAULT_CONFIG_FILE = DEFAULT_CONFIG_DIR / "credentials.toml"
 
-# ``init_config`` 写入的示例模板：使用 SSH config Host 别名，不含任何真实 IP/账号。
-DEFAULT_CLUSTERS = {
-    "429pro": {
-        "host": "429pro",
-        "user": None,
-        "identity_file": None,
-        "ledger_path": "~/.runledger/helper_ledger.json",
-        "helper_command": "python3 -m runledger.helper",
-        "timeout_sec": 30,
-        "submit_timeout_sec": 180,
-        "sacct_available": False,
-        "mode": "ssh",
-    },
-}
+# 默认配置不预置任何私有主机：未提供配置文件时 clusters 为空，绝不向任何主机发起 SSH。
+DEFAULT_CLUSTERS: Dict[str, Dict[str, Any]] = {}
+
+# ``runledger config init`` 写入的注释模板：供用户按需取消注释并修改为自己的集群。
+_CONFIG_TEMPLATE = """# RunLedger cluster configuration (credentials.toml)
+# 说明：
+# - 每个 [clusters.<name>] 定义一个集群，profile 名可任意取（如 my-hpc、scnet）。
+# - 默认 mode = "ssh"：远端无需安装 runledger 包，首次使用自动缓存零依赖 agent 到 ~/.cache/runledger/。
+# - workdir（远端工作目录）请放在跨节点共享存储（如 /home、/scratch、共享 NFS）下，不要放在节点本地 /tmp。
+# - 私钥路径支持 "~" 展开；请勿把本文件提交到公开 git 仓库。
+
+# 示例 1：通用 Slurm 集群（自定义别名，主机与用户名按实际情况填写）
+# [clusters.my-hpc]
+# host = "login.example.edu"
+# user = "your_username"
+# mode = "ssh"
+# strict_host_key = true
+
+# 示例 2：公开超算平台 scnet（国家超算互联网，需使用平台分配的账号与分区）
+# [clusters.scnet]
+# host = "cancon.hpccube.com"
+# port = 65023
+# user = "your_scnet_account"
+# identity_file = "~/.ssh/id_rsa_scnet"
+# mode = "ssh"
+# strict_host_key = true
+
+# 取消上面至少一个示例的注释并修改后，可设置默认集群（多集群时强烈建议设置）：
+# default = "my-hpc"
+"""
 
 VALID_MODES = ("ssh", "helper", "local")
 DEFAULT_APPROVAL_TTL_SEC = 86400.0
@@ -56,6 +72,7 @@ _KNOWN_CLUSTER_KEYS = {
     "name", "host", "user", "port", "identity_file", "ledger_path",
     "helper_command", "timeout_sec", "submit_timeout_sec", "sacct_available",
     "mode", "strict_host_key", "allowed_workdir_root", "approval_ttl_sec",
+    "default_partition", "account",
 }
 
 
@@ -115,6 +132,8 @@ class ClusterConfig:
         "strict_host_key",
         "allowed_workdir_root",
         "approval_ttl_sec",
+        "default_partition",
+        "account",
     )
 
     def __init__(
@@ -133,6 +152,8 @@ class ClusterConfig:
         strict_host_key: bool = True,
         allowed_workdir_root: Optional[str] = None,
         approval_ttl_sec: Optional[float] = None,
+        default_partition: Optional[str] = None,
+        account: Optional[str] = None,
         **extra: Any,
     ):
         if "controlled" in extra:
@@ -175,6 +196,9 @@ class ClusterConfig:
             root_value = None
         if approval_ttl_sec is not None and (isinstance(approval_ttl_sec, bool) or float(approval_ttl_sec) <= 0):
             raise ConfigError("approval_ttl_sec 必须为正数秒数")
+        for label, value in (("default_partition", default_partition), ("account", account)):
+            if value is not None and (not isinstance(value, str) or not value.strip() or value.strip() != value or value.startswith("-")):
+                raise ConfigError(f"集群 {name} 的 {label} 无效: {value!r}")
 
         self.name = name
         self.host = host
@@ -190,6 +214,8 @@ class ClusterConfig:
         self.mode = mode
         self.strict_host_key = strict_host_key
         self.allowed_workdir_root = root_value
+        self.default_partition = default_partition or None
+        self.account = account or None
         self.approval_ttl_sec = (
             float(approval_ttl_sec) if approval_ttl_sec is not None else DEFAULT_APPROVAL_TTL_SEC
         )
@@ -290,12 +316,18 @@ class Config:
             if self.clusters:
                 name = next(iter(self.clusters))
             else:
-                raise ConfigError("无可用集群配置")
+                raise ConfigError(
+                    f"尚未配置任何集群。请创建配置文件 {_resolve_config_file()}，"
+                    "添加 [clusters.<你的集群名>] host=... user=...（可运行 runledger config init 生成模板）"
+                )
 
         if not isinstance(name, str) or not name.strip() or name != name.strip():
             raise ConfigError(f"集群名称无效: {name!r}")
         if name not in self.clusters:
-            raise ConfigError(f"集群不存在: {name}")
+            available = ", ".join(sorted(self.clusters)) or "（空）"
+            raise ConfigError(
+                f"集群不存在: {name}（当前已配置: {available}；配置文件: {_resolve_config_file()}）"
+            )
 
         return self.clusters[name]
 
@@ -328,9 +360,9 @@ def init_config() -> None:
     config_path = _resolve_config_file()
     if config_path.exists():
         return
-    config = Config.from_defaults(config_path=config_path)
-    config.save(config_path)
-    print(f"已创建默认配置: {config_path}")
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    config_path.write_text(_CONFIG_TEMPLATE, encoding="utf-8")
+    print(f"已创建配置模板: {config_path}（请编辑 [clusters.<name>] 填写你的集群信息后取消注释）")
 
 
 _config_override: Optional[Config] = None

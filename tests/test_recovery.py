@@ -219,7 +219,7 @@ def test_ssh_timeout_in_recovery_does_not_lose_attempt(monkeypatch, db_path):
     runner.error = subprocess.TimeoutExpired(cmd="ssh", timeout=1)
     monkeypatch.setattr("runledger.backends.ssh.subprocess.run", runner)
 
-    ssh = SSHBackend(host="429pro", user="mcmf429")
+    ssh = SSHBackend(host="hpc.example.edu", user="researcher")
     ledger = SlurmJobManagerLedger(db_path, ssh)
     intent = _intent()
     result = ledger.submit(intent, ResourceSpec(), "/remote/job.sh")

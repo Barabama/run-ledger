@@ -26,6 +26,17 @@ coverage.xml
 *.db-wal
 *.db-shm
 .ledger/
+.runledger/
+
+# 本地凭据、密钥与配置（绝不提交到公开仓库）
+credentials.toml
+credentials*.toml
+*.pem
+*.key
+id_rsa*
+id_ed25519*
+id_ecdsa*
+*.ppk
 
 # 编辑器 / 系统
 .vscode/

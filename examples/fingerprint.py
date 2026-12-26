@@ -21,7 +21,7 @@ LOCAL_CFG = Config(
     clusters={"demo-cluster": ClusterConfig(name="demo-cluster", host="example.invalid")},
     default_cluster="demo-cluster",
 )
-WORK_DIR = "/nfs_hdd/2025/example/job1"
+WORK_DIR = "/scratch/example/job1"
 
 
 def build(workdir: str = WORK_DIR, artifacts: list[Artifact] | None = None) -> Intent:
@@ -37,13 +37,13 @@ def build(workdir: str = WORK_DIR, artifacts: list[Artifact] | None = None) -> I
 
 def main() -> None:
     a = build()
-    same_but_dotted = build("/nfs_hdd/2025/example/./job1/")
+    same_but_dotted = build("/scratch/example/./job1/")
     diff_manifest_order = Intent(
         command=a.command,
         workdir=a.workdir,
         input_manifest={"data.npz": "sha256:def456", "cfg.yaml": "sha256:abc123"},
     )
-    diff_workdir = build("/nfs_hdd/2025/example/job2")
+    diff_workdir = build("/scratch/example/job2")
     diff_command = Intent(
         command="python train.py --epochs 20", workdir=a.workdir, input_manifest=a.input_manifest
     )
@@ -61,13 +61,13 @@ def main() -> None:
     print("改 command 改 intent_key:    ", a.intent_key() != diff_command.intent_key())
     print("改 input_manifest 改 key:    ", a.intent_key() != diff_manifest.intent_key())
 
-    cpu_spec = ResourceSpec(cpu=4, memory_gb=16, time_limit_min=120, partition="partCPU", job_name="train-cpu")
+    cpu_spec = ResourceSpec(cpu=4, memory_gb=16, time_limit_min=120, partition="cpu", job_name="train-cpu")
     gpu_spec = ResourceSpec(
-        cpu=8, memory_gb=32, time_limit_min=240, partition="partGPU",
+        cpu=8, memory_gb=32, time_limit_min=240, partition="gpu",
         gpu_count=1, gpu_type="v100", job_name="train-gpu",
     )
-    script_cpu = "#!/bin/bash\ncd /nfs_hdd/2025/example/job1\npython train.py --config cfg.yaml\n"
-    script_gpu = "#!/bin/bash\n#SBATCH --partition=partGPU\ncd /nfs_hdd/2025/example/job1\npython train.py --config cfg.yaml\n"
+    script_cpu = "#!/bin/bash\ncd /scratch/example/job1\npython train.py --config cfg.yaml\n"
+    script_gpu = "#!/bin/bash\n#SBATCH --partition=gpu\ncd /scratch/example/job1\npython train.py --config cfg.yaml\n"
 
     # 同一 Intent 搭配不同 ResourceSpec：intent_key 相同，resource_fingerprint 不同。
     plan_cpu = SubmissionPlan.from_intent(a, cpu_spec, script_cpu, config=LOCAL_CFG)

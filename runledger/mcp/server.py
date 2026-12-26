@@ -1,4 +1,4 @@
-"""Run Ledger MCP server (0.1.0 unified tool surface).
+"""Run Ledger MCP server (unified tool surface).
 
 Default surface (read + preview only):
     rl_list, rl_status, rl_show_intent, rl_doctor, rl_preview_submit, rl_preview_cancel
@@ -14,6 +14,8 @@ Security invariants:
 - Never registers ``delivery``, ``ssh_only``, ``controlled``, or ``batch`` tools.
 - Legacy experimental ``--allow-write delivery_submit`` degrades safely to read-only
   mode with a stderr warning instead of crashing or exposing write tools.
+- Tools never leak raw Python tracebacks: ``RunServiceError`` maps to structured JSON
+  errors and unexpected exceptions are reported as structured transport/internal errors.
 """
 
 from __future__ import annotations
@@ -21,6 +23,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import re
 import sys
 from typing import Any, Optional
 
@@ -51,6 +54,8 @@ _SERVER_INSTRUCTIONS = (
     "Before calling rl_submit, you MUST call rl_preview_submit, show the full preview "
     "(script, workdir, resources, guarantees) to the user, and get the user's explicit approval. "
     "Pass only the returned approval_digest to rl_submit (it is persistent across processes and one-time). "
+    "To set resource requirements in rl_preview_submit, pass structured fields in `resources` "
+    "(partition, cpu, memory_gb, time_limit_min, account, gpu_count, gpu_type, qos, etc.). "
     "Never submit with raw scripts, never resubmit on SUBMISSION_UNKNOWN (call rl_reconcile or status first). "
     "Scheduler COMPLETED does not mean artifacts passed validation. "
     "Jobs returned with tracked_in_local_ledger=false were submitted outside this local ledger "
@@ -78,6 +83,66 @@ def _error_json(message: str, code: str = "error", details: Optional[dict] = Non
     if details:
         payload.update(details)
     return _to_json(payload)
+
+
+def _exception_json(exc: Exception) -> str:
+    """把未预期的异常转为安全、结构化、不含 traceback 栈帧的 JSON 错误。"""
+    if isinstance(exc, RunServiceError):
+        return _error_json(exc.message, code=exc.code, details=exc.details)
+    msg = str(exc).strip() or type(exc).__name__
+    if len(msg) > 600:
+        msg = msg[-600:]
+    return _error_json(
+        f"{type(exc).__name__}: {msg}",
+        code="internal_error",
+        details={"hint": "工具执行遇到未预期异常，未自动重试；请检查本地环境/网络或稍后重查状态。"},
+    )
+
+
+_RESOURCES_SUMMARY_KEY_ALIASES = {
+    "partition": "partition", "p": "partition",
+    "cpu": "cpu", "cpus": "cpu", "cpus_per_task": "cpu", "cpus-per-task": "cpu",
+    "memory": "memory_gb", "mem": "memory_gb", "memory_gb": "memory_gb", "mem_gb": "memory_gb",
+    "time": "time_limit_min", "time_limit": "time_limit_min", "time_limit_min": "time_limit_min",
+    "account": "account", "a": "account",
+    "qos": "qos", "q": "qos",
+    "gpu": "gpu_count", "gpu_count": "gpu_count", "gpus": "gpu_count",
+    "gpu_type": "gpu_type",
+    "job_name": "job_name", "job-name": "job_name", "name": "job_name",
+}
+
+
+def _parse_legacy_resources_summary(text: str) -> dict[str, Any]:
+    """兼容解析旧的自由文本 ``resources_summary``（仅限明确的 key=value 对），无法解析立即报错，绝不静默忽略。"""
+    chunks = [c.strip() for c in re.split(r"[,;，；\n]+|\s{2,}", text.strip()) if c.strip()]
+    if not chunks:
+        return {}
+    parsed: dict[str, Any] = {}
+    for chunk in chunks:
+        m = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_-]*)\s*=\s*(.+)", chunk)
+        if not m:
+            raise RunServiceError(
+                f"resources_summary 片段 {chunk!r} 无法解析（已废弃的自由文本参数）。"
+                "请改用结构化参数 resources，例如 {\"partition\": \"compute\", \"cpu\": 4, \"time_limit_min\": 30}",
+                code="invalid_resources_summary",
+                kind="usage",
+            )
+        raw_key, raw_val = m.group(1).lower(), m.group(2).strip()
+        key = _RESOURCES_SUMMARY_KEY_ALIASES.get(raw_key)
+        if key is None:
+            raise RunServiceError(
+                f"resources_summary 中的字段 {m.group(1)!r} 不受支持（请使用结构化 resources 参数并查看字段说明）",
+                code="invalid_resources_summary",
+                kind="usage",
+            )
+        if key in ("cpu", "gpu_count"):
+            try:
+                parsed[key] = int(raw_val)
+            except ValueError as exc:
+                raise RunServiceError(f"resources_summary 的 {key}={raw_val} 不是整数", code="invalid_resources_summary", kind="usage") from exc
+        else:
+            parsed[key] = raw_val
+    return parsed
 
 
 def _normalize_allow_write(allow_write: Optional[list[str]]) -> set[str]:
@@ -128,8 +193,8 @@ def build_server(
         try:
             jobs = await asyncio.to_thread(svc.list_jobs, cluster=cluster, limit=limit)
             return _to_json(jobs)
-        except RunServiceError as exc:
-            return _error_json(exc.message, code=exc.code, details=exc.details)
+        except Exception as exc:
+            return _exception_json(exc)
 
     @server.tool(name="rl_status", description="Get status by Slurm job_id or attempt_id. Pass job_id for a numeric Slurm job id (works even if submitted via plain SSH outside RunLedger), or attempt_id for a tracked attempt UUID. Read-only.")
     async def rl_status(cluster: str, job_id: str = "", attempt_id: str = "") -> str:
@@ -138,8 +203,8 @@ def build_server(
             return _error_json("请提供 job_id 或 attempt_id", code="invalid_argument")
         try:
             return _to_json(await asyncio.to_thread(svc.status, target, cluster=cluster))
-        except RunServiceError as exc:
-            return _error_json(exc.message, code=exc.code, details=exc.details)
+        except Exception as exc:
+            return _exception_json(exc)
 
     @server.tool(name="rl_show_intent", description="Show a recorded attempt's lifecycle state and details by attempt_id (UUID) from the local ledger. Read-only.")
     async def rl_show_intent(cluster: str, attempt_id: str) -> str:
@@ -150,10 +215,19 @@ def build_server(
             if not data.get("tracked_in_local_ledger"):
                 return _error_json(data.get("message") or "本机账本未找到该 attempt_id", code="not_found")
             return _to_json(data)
-        except RunServiceError as exc:
-            return _error_json(exc.message, code=exc.code, details=exc.details)
+        except Exception as exc:
+            return _exception_json(exc)
 
-    @server.tool(name="rl_doctor", description="Layered health check for a cluster (local config, process loaded version/ledger, remote SSH reachability and sbatch availability).")
+    @server.tool(
+        name="rl_doctor",
+        description=(
+            "Layered health check for a cluster. With verify_remote=true (default) it actually connects via SSH "
+            "to check remote agent and sbatch/squeue availability (ok=true reflects real remote reachability). "
+            "With verify_remote=false it ONLY parses local config (ok=true + remote_verification='not_requested' "
+            "does NOT mean the remote cluster is reachable). scheduler_acceptance is always 'not_observed' because "
+            "doctor never submits a test job. Cluster profile defaults (default_partition/account) are reported in local_config."
+        ),
+    )
     async def rl_doctor(cluster: str, verify_remote: bool = True) -> str:
         try:
             report = await asyncio.to_thread(svc.doctor, cluster=cluster, verify_remote=verify_remote)
@@ -163,31 +237,61 @@ def build_server(
                 if pong.get("version") is not None:
                     report["helper_or_agent_version"] = pong.get("version")
             return _to_json(report)
-        except RunServiceError as exc:
-            return _error_json(exc.message, code=exc.code, details=exc.details)
+        except Exception as exc:
+            return _exception_json(exc)
 
-    @server.tool(name="rl_preview_submit", description="Preview a submission plan without submitting. Provide job_script (+ optional workdir) OR spec_file (TOML). Returns the exact final job_script (with receipt wrapper), workdir, resources, guarantees, and an approval_digest valid across processes. Show this preview to the user and get explicit approval before calling rl_submit.")
+    @server.tool(
+        name="rl_preview_submit",
+        description=(
+            "Preview a submission plan WITHOUT submitting or connecting to the cluster. Provide job_script "
+            "(+ optional workdir), OR spec_file (TOML path). Use the structured `resources` object to set or "
+            "override Slurm resources that get written into the exact submitted script: "
+            "partition (str, omit to use Slurm default partition or cluster profile default_partition), "
+            "cpu (int, --cpus-per-task), memory_gb (number in GiB, or string like '8G'/'8192M'), "
+            "time_limit_min (minutes int, or string like '30m'/'02:00:00'), account (str), qos (str), "
+            "job_name (str), gpu_count (int), gpu_type (str), gres (str), nodelist (str). "
+            "Returns the exact final job_script (with receipt wrapper), workdir, resources, guarantees, and an "
+            "approval_digest valid across processes (24h default TTL). Show this preview to the user and get "
+            "explicit approval before calling rl_submit. (Legacy resources_summary is deprecated.)"
+        ),
+    )
     async def rl_preview_submit(
         cluster: str,
         job_script: str = "",
         workdir: str = "",
         spec_file: str = "",
+        resources: Optional[dict[str, Any]] = None,
         resources_summary: str = "",
     ) -> str:
         try:
+            if resources is not None and resources_summary and resources_summary.strip():
+                return _error_json(
+                    "resources 与已废弃的 resources_summary 不能同时传入（请只使用结构化 resources）",
+                    code="ambiguous_resources",
+                )
+            merged_resources: Optional[dict[str, Any]] = dict(resources) if isinstance(resources, dict) else None
+            extra_warnings: list[str] = []
+            if resources_summary and resources_summary.strip():
+                merged_resources = _parse_legacy_resources_summary(resources_summary)
+                extra_warnings.append(
+                    "resources_summary 为已废弃兼容参数；请改用结构化 resources 对象（如 {\"partition\": ..., \"time_limit_min\": ...}）"
+                )
             result = await asyncio.to_thread(
                 svc.preview_submit,
                 cluster=cluster,
                 job_script=job_script or None,
                 workdir=workdir or None,
                 spec_file=spec_file or None,
+                resources=merged_resources,
             )
-            if resources_summary:
-                result["preview"]["resources_summary"] = resources_summary
+            if extra_warnings:
+                plan_warnings = list(result["preview"].get("warnings") or [])
+                plan_warnings.extend(extra_warnings)
+                result["preview"]["warnings"] = plan_warnings
             result["digest"] = result["approval_digest"]
             return _to_json(result)
-        except RunServiceError as exc:
-            return _error_json(exc.message, code=exc.code, details=exc.details)
+        except Exception as exc:
+            return _exception_json(exc)
 
     @server.tool(name="rl_preview_cancel", description="Preview canceling a Slurm job_id. Does NOT cancel anything. Returns an approval_digest to pass to rl_cancel after explicit user approval.")
     async def rl_preview_cancel(cluster: str, job_id: str) -> str:
@@ -195,8 +299,8 @@ def build_server(
             result = await asyncio.to_thread(svc.preview_cancel, job_id, cluster=cluster)
             result["digest"] = result["preview"]["digest"]
             return _to_json(result)
-        except RunServiceError as exc:
-            return _error_json(exc.message, code=exc.code, details=exc.details)
+        except Exception as exc:
+            return _exception_json(exc)
 
     if "submit" in enabled_writes:
 
@@ -213,8 +317,8 @@ def build_server(
                     enforce_approval=True,
                 )
                 return _to_json(res)
-            except RunServiceError as exc:
-                return _error_json(exc.message, code=exc.code, details=exc.details)
+            except Exception as exc:
+                return _exception_json(exc)
 
     if "cancel" in enabled_writes:
 
@@ -232,8 +336,8 @@ def build_server(
                     enforce_approval=True,
                 )
                 return _to_json(res)
-            except RunServiceError as exc:
-                return _error_json(exc.message, code=exc.code, details=exc.details)
+            except Exception as exc:
+                return _exception_json(exc)
 
     if "reconcile" in enabled_writes:
 
@@ -244,8 +348,8 @@ def build_server(
             try:
                 res = await asyncio.to_thread(svc.reconcile, target.strip(), cluster=cluster)
                 return _to_json(res)
-            except RunServiceError as exc:
-                return _error_json(exc.message, code=exc.code, details=exc.details)
+            except Exception as exc:
+                return _exception_json(exc)
 
     return server
 

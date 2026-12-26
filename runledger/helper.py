@@ -1,9 +1,9 @@
 """
-Run Ledger Helper: 429pro 上的单次 JSON RPC 服务.
+Run Ledger Helper: 运行在远端 Slurm 集群上的单次 JSON RPC 服务.
 
 由 SSH 调用::
 
-    ssh <429pro> "python3 -m runledger.helper"
+    ssh <cluster-host> "python3 -m runledger.helper"
 
 从 stdin 读**一个** JSON 对象，向 stdout 写**一个** JSON 对象，日志写 stderr
 （绝不污染 JSON 通道）。
@@ -77,7 +77,7 @@ from typing import Any, Dict, Iterator, List, Mapping, Optional, Tuple
 logger = logging.getLogger("runledger.helper")
 
 # --- 文件锁 ---------------------------------------------------------------
-try:  # 429pro / POSIX
+try:  # POSIX (Linux/macOS/WSL)
     import fcntl  # type: ignore
 except ImportError:  # pragma: no cover - Windows 测试环境
     fcntl = None
@@ -138,7 +138,7 @@ _CLAIMED_STATES = frozenset(
 
 
 def default_ledger_path() -> Path:
-    """账本默认路径（429pro 上位于 ``~/.runledger/``）。"""
+    """账本默认路径（默认位于远端 ``~/.runledger/``）。"""
     override = os.environ.get("RUNLEDGER_HELPER_LEDGER")
     if override:
         return Path(override).expanduser()
@@ -897,7 +897,7 @@ _SACCT_STATE_MAP = {
 def _sacct_available() -> bool:
     """Return True only if sacct is on PATH AND accounting storage actually answers.
 
-    仅检查 ``shutil.which('sacct')`` 会在 429pro 这类禁用了 AccountingStorage
+    仅检查 ``shutil.which('sacct')`` 会在禁用了 AccountingStorage 的集群（如部分自管超算）
     的集群上误报可用。这里执行一次最小 ``sacct`` 探测，并排除禁用提示。
     """
     import shutil

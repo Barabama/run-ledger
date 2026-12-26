@@ -24,7 +24,7 @@ def temp_db():
 
 
 def _intent() -> Intent:
-    return Intent(command="pw.x < pwscf.in", workdir="/nfs_hdd/2025/gaominliang/fault_job")
+    return Intent(command="pw.x < pwscf.in", workdir="/scratch/example/fault_job")
 
 
 # F1: 并发提交同一 intent，只调用一次 sbatch

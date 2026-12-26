@@ -4,8 +4,8 @@
 推荐使用统一入口 :class:`runledger.RunService` 与 :class:`runledger.SubmissionPlan`。
 """
 
-__version__ = "0.1.1"
-__author__ = "gaominliang"
+__version__ = "0.1.2"
+__author__ = "Run Ledger contributors"
 
 # 核心数据模型
 from .models import (

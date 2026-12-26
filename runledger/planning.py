@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import posixpath
+import re
 import shlex
 import tomllib
 from dataclasses import asdict, dataclass, field
@@ -51,10 +52,18 @@ def target_key_for(cluster_cfg: Any) -> str:
 
 
 def _resource_spec_from_mapping(data: Mapping[str, Any]) -> ResourceSpec:
+    alias_map = {"cpus_per_task": "cpu", "mem": "memory_gb", "time": "time_limit_min", "job-name": "job_name"}
     clean: dict[str, Any] = {}
-    for key, value in data.items():
+    for raw_key, value in data.items():
+        key = alias_map.get(str(raw_key), str(raw_key))
         if isinstance(value, dict):
             raise PlanError(f"资源字段 {key} 不能是嵌套表")
+        if isinstance(value, str) and key == "time_limit_min":
+            value = _parse_time_min(value)
+        elif isinstance(value, str) and key == "memory_gb":
+            value = _parse_mem_gb(value)
+        elif key == "memory_gb" and isinstance(value, (int, float)) and not isinstance(value, bool):
+            value = float(value)
         clean[key] = value
     try:
         return ResourceSpec(**clean)
@@ -90,14 +99,14 @@ def _merge_resources_into_script(
     key_aliases = {"cpus_per_task": "cpu", "mem": "memory_gb", "time": "time_limit_min", "job-name": "job_name"}
 
     if isinstance(resources, ResourceSpec):
-        # ResourceSpec 的默认值代表“未显式指定”（cpu=1, memory_gb=2.0, time_limit_min=60, partition="partCPU", gpu_count=0）。
+        # ResourceSpec 的核心字段默认值代表“未显式指定”（cpu=1, memory_gb=2.0, time_limit_min=60, partition=""）。
         # 若脚本已声明该选项，以脚本声明为准（避免默认 partition=partCPU 误伤无默认分区的集群）；
         # 若脚本未声明该选项，则把 ResourceSpec 的值补齐进脚本。
         given: dict[str, Any] = {
             "cpu": resources.cpu if resources.cpu != 1 else None,
             "memory_gb": resources.memory_gb if resources.memory_gb != 2.0 else None,
             "time_limit_min": resources.time_limit_min if resources.time_limit_min != 60 else None,
-            "partition": resources.partition if resources.partition != "partCPU" else None,
+            "partition": resources.partition if resources.partition else None,
         }
         for k in ("nodelist", "account", "qos", "job_name", "gres", "gpu_type"):
             if getattr(resources, k, None) is not None:
@@ -107,9 +116,14 @@ def _merge_resources_into_script(
         given.update(resources.extra_kwargs)
     else:
         raw_map = {key_aliases.get(str(k), str(k)): v for k, v in resources.items()}
-        # 复用 ResourceSpec 校验值格式，但只合并显式给出的键
-        _resource_spec_from_mapping(raw_map)
-        given = dict(raw_map)
+        # 统一规范化字符串单位（如 "30m"、"02:00"、"8G"、"512M"），只合并显式给出的键
+        normalized = _resource_spec_from_mapping(raw_map)
+        given = {}
+        for k in raw_map:
+            canon = key_aliases.get(str(k), str(k))
+            given[canon] = getattr(normalized, canon) if hasattr(normalized, canon) and canon in (
+                "cpu", "memory_gb", "time_limit_min", "partition", "nodelist", "account", "qos", "job_name", "gres", "gpu_type", "gpu_count",
+            ) else raw_map[k]
 
     original_script = job_script
     directives, body = split_script(job_script)
@@ -179,6 +193,10 @@ def _merge_resources_into_script(
         text = original_script
     else:
         text = "#!/bin/bash\n" + "\n".join(directives) + "\n" + "\n".join(body) + "\n"
+    return text, _parse_resources_from_script(text)
+
+
+def _parse_resources_from_script(text: str) -> ResourceSpec:
     check_opts, _ = split_script(text)
     final_opts = parse_sbatch_directives(check_opts)
     # 最终元数据永远由实际提交的脚本指令解析得出，保证 plan.resources 与脚本严格一致
@@ -212,7 +230,7 @@ def _merge_resources_into_script(
             gpu_type=final_spec.gpu_type,
             **combined_kwargs,
         )
-    return text, final_spec
+    return final_spec
 
 
 def _parse_artifacts(raw: Any) -> List[Artifact]:
@@ -382,16 +400,23 @@ class SubmissionPlan:
                     code="workdir_policy",
                 )
 
-        if resources is None:
-            directives, _ = split_script(job_script)
-            opts = parse_sbatch_directives(directives)
-            resource_spec = _resource_spec_from_directives(opts)
-        else:
-            # 显式 resources 必须写入最终脚本字节，保证预览/提交一致且 plan.resources 与脚本一致
-            job_script, resource_spec = _merge_resources_into_script(job_script, resources)
+        job_script, resource_spec = _merge_resources_into_script(job_script, resources or {})
 
+        # profile 级通用默认（default_partition / account）：仅当脚本与显式 resources 均未指定时补齐
         directives, _ = split_script(job_script)
         opts = parse_sbatch_directives(directives)
+        profile_defaults: dict[str, str] = {}
+        has_partition = "partition" in opts or "p" in opts
+        has_account = "account" in opts or "A" in opts
+        if not has_partition and getattr(profile, "default_partition", None):
+            profile_defaults["partition"] = profile.default_partition
+        if not has_account and getattr(profile, "account", None):
+            profile_defaults["account"] = profile.account
+        if profile_defaults:
+            job_script, _ = _merge_resources_into_script(job_script, profile_defaults)
+        directives, _ = split_script(job_script)
+        opts = parse_sbatch_directives(directives)
+        resource_spec = _parse_resources_from_script(job_script)
         for opt, field_value in (("partition", resource_spec.partition), ("account", resource_spec.account)):
             if opt in opts and field_value and opts[opt] and opts[opt] != str(field_value):
                 raise PlanError(f"脚本 --{opt}={opts[opt]} 与 resources.{opt}={field_value} 不一致")
@@ -659,21 +684,36 @@ def _parse_mem_gb(text: str) -> float:
 
 
 def _parse_time_min(text: str) -> int:
-    text = text.strip()
-    parts = text.split(":")
+    raw = str(text).strip()
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([mMhHdD])", raw)
+    if m:
+        factor = {"m": 1, "h": 60, "d": 1440}[m.group(2).lower()]
+        return max(1, int(round(float(m.group(1)) * factor)))
     try:
+        # Slurm 标准格式：MM、HH:MM、HH:MM:SS、D-HH:MM:SS（另兼容 D:HH:MM）
+        if "-" in raw:
+            day_part, rest = raw.split("-", 1)
+            days = int(day_part)
+            sub = [int(x) for x in rest.split(":")]
+            if days >= 0 and len(sub) in (2, 3):
+                total_min = days * 1440 + sub[0] * 60 + sub[1] + ((1 if sub[2] else 0) if len(sub) == 3 else 0)
+                if total_min > 0 and all(x >= 0 for x in sub):
+                    return total_min
+            raise ValueError
+        parts = [int(p) for p in raw.split(":")]
+        if any(p < 0 for p in parts):
+            raise ValueError
+        if len(parts) == 1:
+            return max(1, parts[0])
+        if len(parts) == 2:
+            # HH:MM
+            return max(1, parts[0] * 60 + parts[1])
         if len(parts) == 3:
-            hours, minutes, seconds = (int(p) for p in parts)
-            return max(1, hours * 60 + minutes + (1 if seconds else 0))
-        if len(parts) == 2 and parts[0].isdigit():
-            days, rest = int(parts[0]), parts[1].split(":")
-            if len(rest) == 2:
-                return max(1, (days * 24 + int(rest[0])) * 60 + int(rest[1]))
-        if text.isdigit():
-            return max(1, int(text))
+            # HH:MM:SS
+            return max(1, parts[0] * 60 + parts[1] + (1 if parts[2] else 0))
     except ValueError:
         pass
-    raise PlanError(f"无法解析时限 {text!r}（支持 MM 或 HH:MM:SS）")
+    raise PlanError(f"无法解析时限 {text!r}（支持分钟数如 30/30m，或 HH:MM、HH:MM:SS、D-HH:MM:SS）")
 
 
 def _guarantees_for(mode: str, identity_scope: str) -> Dict[str, str]:

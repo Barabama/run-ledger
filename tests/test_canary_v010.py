@@ -63,129 +63,22 @@ def test_canary_v010_fznet(tmp_path, monkeypatch):
     _run_isolated_lifecycle("fznet", tmp_path, monkeypatch)
 
 
-def _run_isolated_lifecycle(profile_name: str, tmp_path, monkeypatch) -> None:
-    cfg_dir = tmp_path / "cfg"
-    state_dir = tmp_path / "state"
-    cfg_dir.mkdir()
-    global_cfg_file = Config.load()._config_path
-    if global_cfg_file and global_cfg_file.exists():
-        (cfg_dir / "credentials.toml").write_text(global_cfg_file.read_text(encoding="utf-8"), encoding="utf-8")
-    monkeypatch.setenv("RUNLEDGER_CONFIG_DIR", str(cfg_dir))
-    monkeypatch.setenv("RUNLEDGER_STATE_DIR", str(state_dir))
-    monkeypatch.delenv("RUNLEDGER_CONFIG_FILE", raising=False)
+_GENERIC_PROFILE_ENV = "RUNLEDGER_CANARY_GENERIC_PROFILE"
 
-    cfg = Config.load().get_cluster(profile_name, require_explicit=True)
-    assert cfg.mode == "ssh", f"Canary 默认验证 ssh 直连模式，当前 {profile_name} mode={cfg.mode}"
 
-    run_tag = uuid.uuid4().hex[:10]
-    env_root = os.environ.get(_env_key(profile_name), "").strip()
+@pytest.mark.canary(os.environ.get("RUNLEDGER_CANARY_GENERIC_PROFILE", "__unset_generic_profile__"))
+def test_canary_v010_generic_profile(tmp_path, monkeypatch):
+    """任意集群 profile 的通用 Canary 入口（不绑定任何特定服务器名）。
 
-    probe_root = f'"{env_root}"' if env_root else '"$HOME/runledger-canary"'
-    prep_root = _ssh_exec(cfg, f"mkdir -p {probe_root} && cd {probe_root} && pwd")
-    assert prep_root.returncode == 0, f"无法创建远端隔离根目录: {prep_root.stderr}"
-    resolved_root = prep_root.stdout.strip().splitlines()[-1].strip()
-    remote_wd = f"{resolved_root}/rl-canary-{run_tag}"
-    mkdir_res = _ssh_exec(cfg, f"mkdir -p '{remote_wd}'")
-    assert mkdir_res.returncode == 0, f"无法创建隔离作业目录 {remote_wd}: {mkdir_res.stderr}"
+    外部用户用法（先在 ~/.runledger/credentials.toml 里配置自己的集群名 my-cluster）：
+        $env:RUNLEDGER_CANARY_GENERIC_PROFILE = "my-cluster"   # bash: export RUNLEDGER_CANARY_GENERIC_PROFILE=my-cluster
+        python -m pytest tests/test_canary_v010.py -k test_canary_v010_generic_profile \
+            --canary --canary-target my-cluster -v
 
-    svc = RunService(config=Config.load())
-    tracked_job_ids: list[str] = []
-    try:
-        doc = svc.doctor(cluster=profile_name, verify_remote=True)
-        assert doc["local_config"]["mode"] == "ssh"
-
-        part_directive = os.environ.get(
-            f"RUNLEDGER_CANARY_PARTITION_{re.sub(r'[^A-Za-z0-9]', '_', profile_name).upper()}", ""
-        ).strip()
-        if not part_directive:
-            part_directive = {"scnet": "Agent2", "fznet": "c7542"}.get(profile_name, "partCPU")
-        prof_env_suffix = re.sub(r"[^A-Za-z0-9]", "_", profile_name).upper()
-        account_directive = os.environ.get(f"RUNLEDGER_CANARY_ACCOUNT_{prof_env_suffix}", "").strip()
-        extra_sbatch = os.environ.get("RUNLEDGER_CANARY_SBATCH_EXTRA", "").strip()
-        acct_flag = f"--account={account_directive}" if account_directive else ""
-        raw_script = f"{remote_wd}/raw_canary.sh"
-        raw_prep = _ssh_exec(cfg, f"printf '#!/bin/bash\\nsleep 45\\n' > '{raw_script}'")
-        assert raw_prep.returncode == 0
-        raw_sub = _ssh_exec(
-            cfg,
-            f"cd '{remote_wd}' && sbatch --parsable --partition={part_directive} {acct_flag} {extra_sbatch} --time=2 --nodes=1 --ntasks=1 --cpus-per-task=1 --job-name=rl-raw-canary '{raw_script}'",
-        )
-        assert raw_sub.returncode == 0, f"裸 ssh sbatch 提交失败: {raw_sub.stderr or raw_sub.stdout}"
-        raw_jid = raw_sub.stdout.strip().split(";")[0].splitlines()[0].strip()
-        tracked_job_ids.append(raw_jid)
-
-        # 非本账本作业必须可见且标 tracked_in_local_ledger=False，不能报 NOT_SUBMITTED
-        raw_st = svc.status(raw_jid, cluster=profile_name)
-        assert raw_st.get("tracked_in_local_ledger") is False
-        assert raw_st.get("state") != "not_submitted"
-
-        spec_dict = {
-            "cluster": {"name": profile_name},
-            "intent": {
-                "command": "echo 'canary-artifact-ok' > canary_result.txt",
-                "workdir": remote_wd,
-                "expected_artifacts": [{"name": "canary_result", "path_pattern": "canary_result.txt"}],
-            },
-            "resources": {
-                "cpu": 1,
-                "memory_gb": 1,
-                "time_limit_min": 2,
-                "partition": part_directive,
-                "job_name": "rl-rl-canary",
-                **({"account": account_directive} if account_directive else {}),
-            },
-        }
-        prev = svc.preview_submit(cluster=profile_name, spec_dict=spec_dict)
-        assert "approval_digest" in prev
-
-        sub = svc.submit(approval_digest=prev["approval_digest"], cluster=profile_name)
-        assert sub["success"] is True, sub
-        jid, aid = sub["job_id"], sub["attempt_id"]
-        tracked_job_ids.append(jid)
-
-        # 幂等防重：同一 digest 重放不增加调度器提交
-        replay = svc.submit(approval_digest=prev["approval_digest"], cluster=profile_name)
-        assert replay["job_id"] == jid and replay["attempt_id"] == aid
-        assert "replayed_approval_digest" in replay["warnings"]
-
-        terminal_or_evidence = {"finished_unverified", "completed_unvalidated", "succeeded", "failed", "timeout"}
-        last_rec = None
-        saw_finished = False
-        for _ in range(30):
-            time.sleep(3)
-            last_rec = svc.reconcile(aid, cluster=profile_name)
-            if last_rec["state"] in terminal_or_evidence:
-                saw_finished = True
-                break
-
-        if saw_finished:
-            val = svc.validate(aid, cluster=profile_name)
-            assert val["state"] == "succeeded", f"产物验收未通过: {val}"
-            assert val["artifact_state"] == "VALID"
-            print(f"[CANARY PASS][{profile_name}] 全闭环完成并验收通过 job_id={jid} attempt={aid} state={val['state']}")
-        else:
-            assert last_rec is not None and last_rec["job_id"] == jid
-            assert last_rec["state"] in ("queued", "running", "needs_reconcile", "submission_unknown"), last_rec
-            pc = svc.preview_cancel(jid, cluster=profile_name)
-            assert pc["success"] is True
-            c_res = svc.cancel(approval_digest=pc["preview"]["approval_digest"], cluster=profile_name)
-            assert c_res["cancel_requested"] is True, c_res
-            time.sleep(3)
-            st_after = svc.status(jid, cluster=profile_name)
-            live = st_after.get("live_slurm") or {}
-            live_state = live.get("slurm_state")
-            assert live_state in (None, "CANCELLED", "COMPLETING") or live.get("found") is False, (
-                f"取消后实时队列状态异常: {st_after}"
-            )
-            print(f"[CANARY PASS][{profile_name}] 提交/幂等/对账/取消闭环通过（观察窗内仍在排队，未强判产物成功） job_id={jid} live_after_cancel={live_state}")
-
-        pc_raw = svc.preview_cancel(raw_jid, cluster=profile_name)
-        c_raw = svc.cancel(approval_digest=pc_raw["preview"]["approval_digest"], cluster=profile_name)
-        if c_raw["success"] is False:
-            assert c_raw.get("error") in ("not_active", None) or c_raw.get("state") is None
-    finally:
-        for jid in tracked_job_ids:
-            if jid and str(jid).isdigit():
-                _ssh_exec(cfg, f"scancel {jid} 2>/dev/null || true", timeout=20)
-        if remote_wd.startswith(resolved_root.rstrip("/") + "/rl-canary-") and resolved_root:
-            _ssh_exec(cfg, f"rm -rf -- '{remote_wd}'", timeout=20)
+    双重门控不变：必须显式 --canary，且 --canary-target 与该环境变量值完全一致才会运行，
+    否则严格 skip，绝不发起任何 SSH。
+    """
+    target = os.environ.get(_GENERIC_PROFILE_ENV, "").strip()
+    if not target:
+        pytest.skip(f"设置 {_GENERIC_PROFILE_ENV}=<profile> 后并配合同名 --canary-target 运行")
+    _run_isolated_lifecycle(target, tmp_path, monkeypatch)

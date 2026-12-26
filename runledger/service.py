@@ -220,6 +220,52 @@ class RunService:
     # 预览与审批（持久化、跨进程、一次消费）
     # ------------------------------------------------------------------
 
+    def build_plan(
+        self,
+        *,
+        cluster: Optional[str] = None,
+        job_script: Optional[str] = None,
+        spec_file: Optional[str | os.PathLike[str]] = None,
+        spec_dict: Optional[Mapping[str, Any]] = None,
+        workdir: Optional[str] = None,
+        resources: Optional[ResourceSpec | Mapping[str, Any]] = None,
+        intent: Optional[Intent] = None,
+    ) -> SubmissionPlan:
+        """编译 ``SubmissionPlan``（纯本地计算，不写账本、不发起网络）。
+
+        目标集群解析顺序：显式 ``cluster`` 参数 > ``spec`` 中的 ``cluster.name`` > 配置 ``default``。
+        """
+        try:
+            if intent is not None:
+                rspec = resources if isinstance(resources, ResourceSpec) else (ResourceSpec(**resources) if resources else ResourceSpec())
+                script = job_script or self._render_script_for_intent(intent, rspec)
+                target_cluster = cluster or self.get_profile(None, require_explicit=True).name
+                plan = SubmissionPlan.from_intent(intent, rspec, script, cluster=target_cluster, config=self.config())
+            elif spec_file is not None:
+                if resources is not None or workdir is not None:
+                    import tomllib as _toml
+                    doc = _toml.loads(Path(spec_file).read_bytes().decode("utf-8"))
+                    plan = self._plan_from_spec_with_overrides(doc, resources, workdir, cluster)
+                else:
+                    plan = SubmissionPlan.from_toml(spec_file, cluster=cluster, config=self.config())
+            elif spec_dict is not None:
+                plan = self._plan_from_spec_with_overrides(dict(spec_dict), resources, workdir, cluster)
+            elif job_script is not None:
+                plan = SubmissionPlan.from_script(
+                    job_script, cluster=cluster, workdir=workdir,
+                    resources=resources, config=self.config(), require_explicit_cluster=True,
+                )
+            else:
+                raise PlanError("预览需要 job_script、spec_file 或 spec_dict")
+        except PlanError as exc:
+            raise RunServiceError(str(exc), code=exc.code, kind="usage") from exc
+        except ConfigError as exc:
+            raise RunServiceError(str(exc), code="config_error", kind="usage") from exc
+        except (ValueError, OSError) as exc:
+            raise RunServiceError(str(exc), code="plan_error", kind="usage") from exc
+
+        return plan
+
     def preview_submit(
         self,
         *,
@@ -232,28 +278,11 @@ class RunService:
         intent: Optional[Intent] = None,
         ttl_sec: Optional[float] = None,
     ) -> Dict[str, Any]:
-        profile = self.get_profile(cluster, require_explicit=True)
-        try:
-            if intent is not None:
-                rspec = resources if isinstance(resources, ResourceSpec) else (ResourceSpec(**resources) if resources else ResourceSpec())
-                script = job_script or self._render_script_for_intent(intent, rspec)
-                plan = SubmissionPlan.from_intent(intent, rspec, script, cluster=profile.name, config=self.config())
-            elif spec_file is not None:
-                plan = SubmissionPlan.from_toml(spec_file, cluster=profile.name, config=self.config())
-            elif spec_dict is not None:
-                plan = SubmissionPlan.from_toml(dict(spec_dict), cluster=profile.name, config=self.config())
-            elif job_script is not None:
-                plan = SubmissionPlan.from_script(
-                    job_script, cluster=profile.name, workdir=workdir,
-                    resources=resources, config=self.config(), require_explicit_cluster=True,
-                )
-            else:
-                raise PlanError("预览需要 job_script、spec_file 或 spec_dict")
-        except PlanError as exc:
-            raise RunServiceError(str(exc), code=exc.code, kind="usage") from exc
-        except (ValueError, OSError) as exc:
-            raise RunServiceError(str(exc), code="plan_error", kind="usage") from exc
-
+        plan = self.build_plan(
+            cluster=cluster, job_script=job_script, spec_file=spec_file,
+            spec_dict=spec_dict, workdir=workdir, resources=resources, intent=intent,
+        )
+        profile = self.get_profile(plan.cluster, require_explicit=True)
         return self._store_preview_plan(plan, profile, ttl_sec=ttl_sec)
 
     def _store_preview_plan(self, plan: SubmissionPlan, profile: Any, ttl_sec: Optional[float] = None) -> Dict[str, Any]:
@@ -311,6 +340,29 @@ class RunService:
         from .planning import _script_from_command
         return _script_from_command(intent.command, intent.workdir, resources)
 
+    def _plan_from_spec_with_overrides(
+        self,
+        doc: Dict[str, Any],
+        resources: Optional[ResourceSpec | Mapping[str, Any]],
+        workdir: Optional[str],
+        profile: Any,
+    ) -> SubmissionPlan:
+        target_cluster = profile if isinstance(profile, str) else getattr(profile, "name", None)
+        doc = dict(doc)
+        if resources is not None:
+            existing = doc.get("resources")
+            if isinstance(existing, Mapping) and not isinstance(resources, ResourceSpec):
+                merged: Dict[str, Any] = dict(existing)
+                merged.update(resources)
+                doc["resources"] = merged
+            else:
+                doc["resources"] = resources.to_dict() if isinstance(resources, ResourceSpec) else dict(resources)
+        if workdir:
+            intent_section = dict(doc.get("intent")) if isinstance(doc.get("intent"), Mapping) else {}
+            intent_section["workdir"] = workdir
+            doc["intent"] = intent_section
+        return SubmissionPlan.from_toml(doc, cluster=target_cluster, config=self.config())
+
     # ------------------------------------------------------------------
     # 提交执行
     # ------------------------------------------------------------------
@@ -344,6 +396,12 @@ class RunService:
                 raise RunServiceError("approval_digest 格式无效（应为 32 位十六进制）", code="approval_invalid", kind="usage")
             digest_to_use = approval_digest.strip()
             grant_info, found_cluster = self._find_grant(digest_to_use, cluster)
+            if grant_info and grant_info.get("cluster_mismatch_grant"):
+                raise RunServiceError(
+                    f"approval_digest 属于集群 '{grant_info['actual_cluster']}'，不能用于集群 '{cluster}' 提交",
+                    code="approval_cluster_mismatch", kind="usage",
+                    details={"expected_cluster": grant_info["actual_cluster"], "requested_cluster": cluster},
+                )
             if grant_info is None or grant_info.get("action") != "submit":
                 raise RunServiceError("approval_digest 不存在或用途不符，请重新预览", code="approval_invalid", kind="usage")
             spec = grant_info.get("spec") or {}
@@ -353,6 +411,13 @@ class RunService:
             profile = self.get_profile(found_cluster, require_explicit=True)
             current_tkey = target_key_for(profile)
             if grant_info["target_key"] != current_tkey:
+                plan_cluster = plan_dict.get("cluster")
+                if plan_cluster and plan_cluster != profile.name:
+                    raise RunServiceError(
+                        f"approval_digest 对应的计划属于集群 '{plan_cluster}'，与目标集群 '{profile.name}' 不一致",
+                        code="approval_cluster_mismatch", kind="usage",
+                        details={"expected_cluster": plan_cluster, "requested_cluster": profile.name},
+                    )
                 raise RunServiceError(
                     "自预览以来集群连接配置（host/user/port/模式等）已变化，拒绝用旧批准提交",
                     code="target_changed", kind="usage", details={"state": "BLOCKED"},
@@ -585,11 +650,30 @@ class RunService:
         return (AttemptState.QUEUED, str(job_id), None) if job_id else (AttemptState.SUBMISSION_UNKNOWN, None, "no job_id")
 
     def _find_grant(self, digest: str, cluster: Optional[str]) -> tuple[Optional[dict], Optional[str]]:
+        def _existing_ledger(name: str) -> Optional[SlurmJobManagerLedger]:
+            if name in self._ledgers:
+                return self._ledgers[name]
+            path = self._db_path_override if self._db_path_override is not None else _default_ledger_path(name)
+            if not Path(path).is_file():
+                return None
+            return self.ledger_for(name)
+
         if cluster is not None:
-            info = self.ledger_for(cluster).get_approval_grant(digest)
-            return (info, cluster) if info is not None else (None, None)
+            ledger = _existing_ledger(cluster)
+            info = ledger.get_approval_grant(digest) if ledger is not None else None
+            if info is not None:
+                return info, cluster
+            for name in self.config().list_clusters():
+                if name == cluster:
+                    continue
+                other_ledger = _existing_ledger(name)
+                other = other_ledger.get_approval_grant(digest) if other_ledger is not None else None
+                if other is not None:
+                    return {"cluster_mismatch_grant": True, "actual_cluster": name}, name
+            return None, None
         for name in self.config().list_clusters():
-            info = self.ledger_for(name).get_approval_grant(digest)
+            ledger = _existing_ledger(name)
+            info = ledger.get_approval_grant(digest) if ledger is not None else None
             if info is not None:
                 return info, name
         return None, None
@@ -1153,6 +1237,12 @@ class RunService:
                 raise RunServiceError("approval_digest 格式无效", code="approval_invalid", kind="usage")
             digest_to_consume = approval_digest.strip()
             grant_info, found_cluster = self._find_grant(digest_to_consume, cluster)
+            if grant_info and grant_info.get("cluster_mismatch_grant"):
+                raise RunServiceError(
+                    f"取消 approval_digest 属于集群 '{grant_info['actual_cluster']}'，不能用于集群 '{cluster}'",
+                    code="approval_cluster_mismatch", kind="usage",
+                    details={"expected_cluster": grant_info["actual_cluster"], "requested_cluster": cluster},
+                )
             if grant_info is None or grant_info["action"] != "cancel":
                 raise RunServiceError("取消审批 digest 不存在或用途不符", code="approval_invalid", kind="usage")
             jid_from_grant = str(grant_info["spec"].get("job_id") or "")
@@ -1379,23 +1469,40 @@ class RunService:
         try:
             profile = self.get_profile(cluster, require_explicit=False)
         except RunServiceError as exc:
-            return {"ok": False, "layer": "local_config", "error": exc.message}
+            return {
+                "ok": False, "layer": "local_config", "error": exc.message, "error_code": exc.code,
+                "local_config": {"ok": False}, "remote_verification": "not_requested",
+                "scheduler_acceptance": "not_observed",
+            }
         cfg = self.config()
+        ledger_db_path = (
+            str(self._db_path_override)
+            if self._db_path_override is not None
+            else str(_default_ledger_path(profile.name))
+        )
         report: Dict[str, Any] = {
             "cluster": profile.name,
             "local_config": {
                 "ok": True, "config_path": str(cfg._config_path) if cfg._config_path else None,
                 "host": profile.host, "user": profile.user, "port": profile.port,
                 "mode": profile.mode, "strict_host_key": profile.strict_host_key,
+                "default_partition": getattr(profile, "default_partition", None),
+                "default_account": getattr(profile, "account", None),
             },
             "process_loaded": {
                 "package_version": _package_version(),
                 "service_pid": os.getpid(),
-                "ledger_db": str(self.ledger_for(profile.name).db_path),
+                "ledger_db": ledger_db_path,
             },
+            "local_config_ok": True,
             "remote_verification": "not_requested",
             "scheduler_acceptance": "not_observed",
             "ok": True,
+            "note": (
+                "仅验证了本地配置可解析（未连接远端）"
+                if not verify_remote
+                else "远端 SSH 与 Slurm 工具可达性已检查；scheduler_acceptance 未经试投不会确认"
+            ),
         }
         if not verify_remote:
             return report

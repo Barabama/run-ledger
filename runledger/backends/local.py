@@ -3,7 +3,7 @@ LocalBackend: 本机 Slurm CLI 适配器（Windows / WSL / Linux）
 
 本后端直接调用本机的 ``sbatch`` / ``squeue`` / ``scancel``，适用于：
 
-* 在 429pro 登录节点等*有真实 Slurm* 的 Linux 主机上运行；
+* 在任意*有真实 Slurm* 的 Linux 登录节点上运行；
 * 在 Windows 上通过 WSL 运行（Slurm CLI 必须在 ``PATH`` 中）；
 * 作为 SSH helper 内部逻辑的原型（helper 也可直接复用本类）。
 

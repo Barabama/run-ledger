@@ -1,14 +1,14 @@
 # Run Ledger 提交规格示例（供 `SubmissionPlan.from_toml` / `RunService.preview_submit(spec_file=...)` 使用）
-# cluster.name 需存在于集群配置中；默认配置自带 "429pro"，也可换成你自己配置的集群名。
+# cluster.name 需存在于你自己的 ~/.runledger/credentials.toml 中；请改成你配置的集群 profile 名。
 # 若调用时另外显式传入 cluster/--cluster，必须与这里的 name 一致，否则按 cluster_conflict 拒绝。
 
 [cluster]
-name = "429pro"
-remote_workdir = "/nfs_hdd/2025/example/job123"
+name = "my-hpc"
+remote_workdir = "/scratch/your_user/job123"
 
 [intent]
 command = "pw.x < pwscf.in > pwscf.out 2>&1"
-workdir = "/nfs_hdd/2025/example/job123"
+workdir = "/scratch/your_user/job123"
 
 [intent.input_manifest]
 "pwscf.in" = "sha256:REPLACE_ME"
@@ -23,5 +23,5 @@ cpu = 4
 memory_gb = 16
 gpu_count = 0
 time_limit_min = 120
-partition = "partCPU"
+partition = "compute"  # 按你的集群实际分区填写；若集群有默认分区也可省略此项
 job_name = "demo-qe"

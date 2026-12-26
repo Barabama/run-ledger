@@ -24,7 +24,7 @@ def temp_db():
 
 
 def _intent() -> Intent:
-    return Intent(command="pw.x < pwscf.in", workdir="/nfs_hdd/2025/gaominliang/semantics_job")
+    return Intent(command="pw.x < pwscf.in", workdir="/scratch/example/semantics_job")
 
 
 SPEC = ResourceSpec(cpu=1)

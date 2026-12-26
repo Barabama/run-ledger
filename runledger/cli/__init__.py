@@ -134,6 +134,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_submit.add_argument("--yes", action="store_true", help="确认执行提交（未传 --approval-digest 时按本地幂等计划直接认领提交）")
     p_submit.add_argument("--force", action="store_true", help="不支持强制重投（传入将明确报错）")
     p_submit.add_argument("--reason", default=None, help="与 --force 配套（当前不支持）")
+    p_submit.add_argument("--partition", help="指定/覆盖分区（写入最终脚本 #SBATCH --partition；不填则用脚本或集群默认分区）")
+    p_submit.add_argument("--account", help="指定/覆盖 Slurm 账户（写入 #SBATCH --account）")
+    p_submit.add_argument("--time", dest="time_limit", help="最长运行时间，分钟数或 HH:MM:SS（如 30 或 02:00:00）")
+    p_submit.add_argument("--cpus", type=int, help="每任务 CPU 数（写入 #SBATCH --cpus-per-task）")
+    p_submit.add_argument("--mem-gb", type=float, help="内存（GiB，写入 #SBATCH --mem）")
 
     p_status = sub.add_parser("status", help="查询 attempt、intent 或 job_id 的状态", parents=[common])
     p_status.add_argument("target", help="attempt_id | job_id | intent_key")
@@ -188,6 +193,11 @@ def _cmd_submit(args: argparse.Namespace, svc: RunService) -> int:
     if args.approval_digest:
         if args.spec or args.script:
             raise RunServiceError("--approval-digest 已绑定预览脚本，不要再传 spec/--script（防止混淆已批准内容）", code="ambiguous_submit", kind="usage")
+        if args.workdir or args.partition or args.account or args.time_limit or args.cpus is not None or args.mem_gb is not None:
+            raise RunServiceError(
+                "--approval-digest 已绑定预览时的脚本与 workdir/资源参数，不要同时传 --workdir/--partition/--account/--time/--cpus/--mem-gb（如需变更请重新预览）",
+                code="ambiguous_submit", kind="usage",
+            )
         result = svc.submit(approval_digest=args.approval_digest, cluster=args.cluster, caller="cli")
         if args.json:
             _emit_json(result)
@@ -196,19 +206,35 @@ def _cmd_submit(args: argparse.Namespace, svc: RunService) -> int:
             print(result.get("message", ""))
         return _result_exit_code(result, result.get("kind", "business"))
 
-    spec_dict = None
+    if args.spec and args.script:
+        raise RunServiceError("spec.toml 与 --script 不能同时传入", code="ambiguous_submit", kind="usage")
+    resource_overrides: dict[str, Any] = {}
+    for opt_key, value in (
+        ("partition", args.partition),
+        ("account", args.account),
+        ("time_limit_min", args.time_limit),
+        ("cpu", args.cpus),
+        ("memory_gb", args.mem_gb),
+    ):
+        if value is not None:
+            resource_overrides[opt_key] = value
+
     if args.spec:
         p = Path(args.spec)
         if not p.is_file():
             raise RunServiceError(f"spec 文件不存在: {args.spec}", code="spec_missing", kind="usage")
-        # 先本地编译 Plan（dry-run 与执行完全同一份计划）
-        plan = SubmissionPlan.from_toml(str(p), cluster=args.cluster, config=svc.config())
+        plan = svc.build_plan(
+            cluster=args.cluster, spec_file=str(p), resources=resource_overrides or None, workdir=args.workdir,
+        )
     elif args.script:
         sp = Path(args.script)
         if not sp.is_file():
             raise RunServiceError(f"脚本文件不存在: {args.script}", code="script_missing", kind="usage")
         script_text = sp.read_text(encoding="utf-8")
-        plan = SubmissionPlan.from_script(script_text, cluster=args.cluster, workdir=args.workdir, config=svc.config())
+        plan = svc.build_plan(
+            cluster=args.cluster, job_script=script_text, workdir=args.workdir,
+            resources=resource_overrides or None,
+        )
     else:
         raise RunServiceError("submit 需要 spec.toml、--script 或 --approval-digest", code="missing_input", kind="usage")
 
@@ -329,13 +355,22 @@ def _cmd_doctor(args: argparse.Namespace, svc: RunService) -> int:
     if args.json:
         _emit_json(report)
     else:
-        print(f"cluster={report['cluster']}  ok={report['ok']}")
-        print(f"mode={report['local_config']['mode']}  target={report['local_config'].get('user') or ''}@{report['local_config']['host']}  strict_host_key={report['local_config']['strict_host_key']}")
-        print(f"ledger_db={report['process_loaded']['ledger_db']}  package={report['process_loaded']['package_version']}")
-        print(f"remote_verification: {report['remote_verification']}")
-        if report.get("warning"):
-            print(f"warning: {report['warning']}")
-    return EXIT_OK if report.get("ok") else EXIT_TRANSPORT
+        if not report.get("local_config", {}).get("ok"):
+            print(f"local_config=FAILED  ok={report.get('ok')}")
+            print(f"error: {report.get('error')}")
+        else:
+            lc = report["local_config"]
+            print(f"cluster={report.get('cluster')}  ok={report.get('ok')}")
+            print(f"mode={lc['mode']}  target={lc.get('user') or ''}@{lc['host']}  strict_host_key={lc.get('strict_host_key')}")
+            pl = report.get("process_loaded") or {}
+            if pl:
+                print(f"ledger_db={pl.get('ledger_db')}  package={pl.get('package_version')}")
+            print(f"remote_verification: {report.get('remote_verification')}")
+            if report.get("warning"):
+                print(f"warning: {report['warning']}")
+    if not report.get("ok"):
+        return EXIT_USAGE if not report.get("local_config", {}).get("ok", False) else EXIT_TRANSPORT
+    return EXIT_OK
 
 
 def _cmd_config(args: argparse.Namespace) -> int:

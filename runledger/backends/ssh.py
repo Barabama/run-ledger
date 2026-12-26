@@ -1,5 +1,5 @@
 """
-SSHBackend: 通过 SSH 调用 429pro 上的 ``runledger-helper``.
+SSHBackend: 通过 SSH 调用远端 Slurm 集群上的 ``runledger-helper``.
 
 传输协议
 --------
