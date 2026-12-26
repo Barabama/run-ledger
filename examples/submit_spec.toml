@@ -1,8 +1,9 @@
-# Run Ledger 提交规格示例（Phase 2 CLI `runledger submit spec.toml` 使用）
+# Run Ledger 提交规格示例（供 `SubmissionPlan.from_toml` / `RunService.preview_submit(spec_file=...)` 使用）
+# cluster.name 需存在于集群配置中；默认配置自带 "429pro"，也可换成你自己配置的集群名。
+# 若调用时另外显式传入 cluster/--cluster，必须与这里的 name 一致，否则按 cluster_conflict 拒绝。
 
 [cluster]
 name = "429pro"
-ssh_host = "429pro"
 remote_workdir = "/nfs_hdd/2025/example/job123"
 
 [intent]

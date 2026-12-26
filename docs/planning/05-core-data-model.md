@@ -1,5 +1,26 @@
 # 05 核心数据模型与状态机
 
+> **状态说明（v0.1.0 起）**：本文是 RunLedger 规划/设计阶段的历史提案记录，保留原文以备溯源，**不代表当前实现或开发授权**。当前生效的统一架构、命令/工具表面、审批与兼容政策以 [`../architecture.md`](../architecture.md)、[`../development/v0.1.0-consolidation.md`](../development/v0.1.0-consolidation.md) 与 `main` 分支代码（v0.1.0）为准。文中提及的 `delivery`、`ssh_only`、L0–L3 专用工具分级等专用口子已在 v0.1.0 裁剪或收敛；旧 Python 入口在 0.1.x 保留并发 `DeprecationWarning`，计划于 0.2.x 移除。
+
+## v0.1.0 实现与 v2 契约对照
+
+> 本节以 v0.1.0 代码事实（`runledger/models.py`、`runledger/planning.py`、`runledger/ledger.py`、`runledger/service.py`、`runledger/remote_agent.py`）为准，记录原提案契约的落地情况与已实现差异，不回改下文历史提案正文。
+
+### 已落地的契约
+
+- **`intent_key`（v2 组成）**：`Intent.__post_init__` 先用 `posixpath.normpath` 规范化 `workdir`（要求为远端绝对 POSIX 路径）；`intent_key()` 仅对 `{"command", "workdir", "input_manifest"}` 做 `sort_keys=True` JSON 序列化后取 SHA-256 前 16 位十六进制。**不含 `resources`（含 `time_limit`）与 `expected_artifacts`**；后两者按 attempt 记录（产物落 `artifacts` 表，`resource_fingerprint` 落 `attempts` 表）。`SubmissionPlan` 编译计划与 `RunService` 复用同一 `intent_key`。
+- **`attempt_token` 预落盘（sbatch 前原子提交）**：`attempts.attempt_token` 为 UUID 且带 `UNIQUE NOT NULL` 约束。`ledger.claim_with_approval`（以及兼容层 `_claim_internal`）在独立数据库事务内插入 `state = 'submission_pending'` 的 attempt 行并同步写入 `attempt_states` 历史行，**事务退出提交后才进入事务外的 `_execute_submit` / `sbatch`**；token 通过 Slurm `--comment "rl:<token>"` 传递，用于断线或超时后的对账恢复。
+- **SQLite 事务 `BEGIN IMMEDIATE` 认领**：`_get_db_connection(..., immediate=True)` 开启 `BEGIN IMMEDIATE`（Windows 另叠加 `msvcrt` 文件锁）先取写锁。同一事务内完成幂等判定、分配 `attempt_number`（`UNIQUE(intent_key, attempt_number)`）、插入 attempt、追加状态历史与消费审批凭据；调度器调用（`sbatch`）放在事务外，避免长事务持锁，同时禁止结果未知时盲目重投。
+- **状态历史表 `attempt_states`**：建表包含 `state_id`（自增 PK）、`attempt_id`（FK）、`state`、`reason`、`recorded_at`；认领与后续状态/观测更新（`update_attempt_state` / `update_observation`）向该表追加历史记录，`attempts.state` 保存当前状态快照。
+- **生命周期与验收状态分离**：`AttemptState` 枚举（小写值入库）区分提交握手（`submission_pending` / `submission_unknown` / `rejected` / `not_submitted`）、Slurm 执行（`queued` / `running` / `succeeded` / `failed` / `timeout` / `cancelled` / `node_fail` 等）与验收相关状态（`completed_unvalidated`、`artifact_invalid`、`finished_unverified`）；`ArtifactValidationState`（`unchecked` / `valid` / `invalid` / `lost`）与 `artifacts` 表独立记录产物验收结果。`RunService.validate` 明确非零退出码/失败态优先于残留产物文件存在性。
+
+### v0.1.0 在契约基础上的演进与差异（明确记录）
+
+- **新增 `approval_grants` 表（持久化审批凭据）**：字段为 `digest`（PK）、`cluster`、`action`、`target_key`、`spec_json`、`created_at`、`expires_at`、`consumed_at`、`attempt_id`、`status`（默认 `'PREVIEWED'`）、`last_error`。默认 TTL 为 **86400 秒（24 小时）**（集群 `approval_ttl_sec` 或预览参数可覆盖），跨进程与重启有效。在 `BEGIN IMMEDIATE` 事务内一次性原子消费（`UPDATE ... WHERE digest = ? AND consumed_at IS NULL`）并与 attempt 认领绑定；**重放同一已消费 digest 直接幂等返回其关联的原 attempt（附 `replayed_approval_digest` 警告），绝不再次调用 `sbatch`**。若因 `BLOCKED` 策略未消费，可在有效期内使用。`preview_submit` 预览同时绑定 `target_key`（host/user/port/mode 等连接目标摘要），目标配置变化会拒绝旧批准提交。
+- **`attempts` 表新增脚本与观测辅助列**：在原列基础上迁移新增 `script_sha256`、`script_text`（实际提交的包装后最终脚本及其哈希，另有 `idx_attempts_workdir_script` 索引）、`slurm_state`（观测到的原始 Slurm 状态）和 `source`（观测来源，如 submit/observe/reconcile），并配有 `job_records` 缓存表。此外统一服务层新增计划编译 `SubmissionPlan`（含 `plan_hash`、最终包装脚本 `script_sha256` 与 `original_script_sha256`、`guarantees`）。
+- **账本归属本机 SQLite，远端只放零依赖 agent 与回执/脚本工作区**：`ssh`（`SshDirectBackend`）与 `local` 模式下权威账本保存在**本机** SQLite（默认路径由 `RUNLEDGER_STATE_DIR` 或 `RUNLEDGER_CONFIG_DIR/state/<cluster>/ledger.db` 决定，缺省 `~/.runledger/clusters/<cluster>/ledger.db`），跨机器不共享本地账本；`ssh` 模式远端**不部署账本数据库**，只按需将零依赖脚本放到 `$HOME/.cache/runledger/rl_agent_<sha>.py`（0700、内容寻址原子替换）执行，并在作业 `<workdir>/.runledger/<attempt_id>/receipt.started.json` 与 `receipt.exited.json` 写入原子回执（脚本工作副本位于 `<workdir>/.runledger/scripts/`）。`helper` 模式才在远端 helper 侧持有 token 账本、本机同时保留意图级账本。下文第 2 节中的 `canonical_payload`、`labels` 列或“远端权威账本”等早期草案字段/布局以实际建表 SQL 与上述实现为准。
+- **`resource_fingerprint` 的角色**：`ResourceSpec.fingerprint()` 是 `to_dict()` 规范化 JSON 的 SHA-256 前 16 位，作为 `SubmissionPlan.resource_fingerprint` 写入 `attempts.resource_fingerprint`，用于标识一次提交尝试实际使用的资源规格并在状态结果中返回。它**不参与 `intent_key`，也不作为幂等认领的去重键**——`claim_with_approval` / `_claim_internal` 的活跃与可复用判定只看 `intent_key` 及 attempt 状态（`_active_attempt` / `_REUSABLE_STATES`），不会因资源变化而在同 `intent_key` 下绕过活跃保护自动并行重提。
+
 ## 0. 设计原则
 
 1. **状态分离**：Slurm 作业状态（slurm_state） ≠ 提交尝试状态（attempt_state） ≠ 科学产物状态（artifact_state）。

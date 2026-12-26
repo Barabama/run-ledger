@@ -1,5 +1,7 @@
 # 18 · 评审后的开发路线
 
+> **状态说明（v0.1.0 起）**：本文是 RunLedger 规划/设计阶段的历史提案记录，保留原文以备溯源，**不代表当前实现或开发授权**。当前生效的统一架构、命令/工具表面、审批与兼容政策以 [`../architecture.md`](../architecture.md)、[`../development/v0.1.0-consolidation.md`](../development/v0.1.0-consolidation.md) 与 `main` 分支代码（v0.1.0）为准。文中提及的 `delivery`、`ssh_only`、L0–L3 专用工具分级等专用口子已在 v0.1.0 裁剪或收敛；旧 Python 入口在 0.1.x 保留并发 `DeprecationWarning`，计划于 0.2.x 移除。
+
 **2026-12-14 提案，非发布记录或日期承诺。** 包版本以 [pyproject.toml](../../pyproject.toml) 为准，审查时为 `0.0.1`；[MCP server](../../runledger/mcp/server.py) 的 `0.3.0` 是组件版本，不代表下面的包里程碑已经交付。
 
 从 [v0.0.1 评审](../reviews/v0.0.1-code-review.md) 到 [v0.0.2 可执行清单](../development/v0.0.2-todolist.md)，再到 [目标架构](17-architecture-refactoring.md)。[12 早期路线](12-roadmap.md)、[15 Phase 2](15-p2-roadmap.md) 与 [16 MCP 设计](16-mcp-concept-design.md) 保留为历史背景；本次排序不自动批准其中的部署、数据迁移或写权限。

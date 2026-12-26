@@ -1,5 +1,7 @@
 # 08 SSH 传输与 Helper 协议设计
 
+> **状态说明（v0.1.0 起）**：本文是 RunLedger 规划/设计阶段的历史提案记录，保留原文以备溯源，**不代表当前实现或开发授权**。当前生效的统一架构、命令/工具表面、审批与兼容政策以 [`../architecture.md`](../architecture.md)、[`../development/v0.1.0-consolidation.md`](../development/v0.1.0-consolidation.md) 与 `main` 分支代码（v0.1.0）为准。文中提及的 `delivery`、`ssh_only`、L0–L3 专用工具分级等专用口子已在 v0.1.0 裁剪或收敛；旧 Python 入口在 0.1.x 保留并发 `DeprecationWarning`，计划于 0.2.x 移除。
+
 ## 0. 目标
 
 - **客户端（Windows/Python）**负责：构造 JSON 请求、SSH 调用、解析 JSON 响应；不写 Ledger，不运行 sbatch。

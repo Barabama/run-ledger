@@ -1,5 +1,7 @@
 # 03 相关项目比较
 
+> **状态说明（v0.1.0 起）**：本文是 RunLedger 规划/设计阶段的历史提案记录，保留原文以备溯源，**不代表当前实现或开发授权**。当前生效的统一架构、命令/工具表面、审批与兼容政策以 [`../architecture.md`](../architecture.md)、[`../development/v0.1.0-consolidation.md`](../development/v0.1.0-consolidation.md) 与 `main` 分支代码（v0.1.0）为准。文中提及的 `delivery`、`ssh_only`、L0–L3 专用工具分级等专用口子已在 v0.1.0 裁剪或收敛；旧 Python 入口在 0.1.x 保留并发 `DeprecationWarning`，计划于 0.2.x 移除。
+
 > 查询日期：2026-12-07。方法：PyPI、GitHub README、许可证文件（已下载或 raw 下载）。未核实项等标注 UNKNOWN。
 
 ## 0. 名称占用检查（PyPI，2026-12-07）
