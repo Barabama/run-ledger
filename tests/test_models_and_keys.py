@@ -212,6 +212,7 @@ def test_resource_spec_sbatch_flags():
         cpu=2,
         memory_gb=4,
         gpu_count=1,
+        gpu_type="v100",
         time_limit_min=30,
         nodelist="node01",
         constraint="gpu40",
@@ -223,6 +224,12 @@ def test_resource_spec_sbatch_flags():
     assert "--gres=gpu:v100:1" in flags
     assert "--nodelist=node01" in flags
     assert "--constraint=gpu40" in flags
+
+    # 未指定型号时按 Slurm 通用 GPU 类型渲染，不绑定特定集群的 v100
+    generic = ResourceSpec(gpu_count=2)
+    assert "--gres=gpu:2" in generic.to_sbatch_flags()
+    assert "gpu_type" not in generic.to_sbatch_flags()
+    assert "--gpu-type" not in " ".join(generic.to_sbatch_flags())
 
 
 def test_resource_spec_toml_contract():

@@ -81,7 +81,7 @@ def test_e03_python_version_on_429pro():
     """E03: Check available Python 3 version on 429pro."""
     cfg = get_config().clusters["429pro"]
 
-    cmd = ["ssh", f"{cfg.user}@{cfg.host}", "python3", "--version"]
+    cmd = ["ssh", cfg.target, "python3", "--version"]
 
     result = subprocess.run(
         cmd,
@@ -137,7 +137,7 @@ def test_e02_429e_nfs_access():
     cfg_429e = get_config().clusters["B5070"]
 
     # Test 429e can access its home directory using absolute path
-    cmd = ["ssh", f"{cfg_429e.user}@{cfg_429e.host}", "bash", "-c", "ls $HOME"]
+    cmd = ["ssh", cfg_429e.target, "bash", "-c", "ls $HOME"]
     result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
 
     assert result.returncode == 0, f"429e cannot access home: {result.stderr}"
@@ -153,7 +153,7 @@ def test_e04_gpu_allocation():
     cfg_429pro = get_config().clusters["429pro"]
 
     # Query Slurm for GPU GRES
-    cmd = ["ssh", f"{cfg_429pro.user}@{cfg_429pro.host}", "sinfo", "-o", "%G", "--noheader"]
+    cmd = ["ssh", cfg_429pro.target, "sinfo", "-o", "%G", "--noheader"]
     result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
 
     assert result.returncode == 0, f"sinfo failed: {result.stderr}"

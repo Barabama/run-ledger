@@ -173,20 +173,11 @@ def test_vanished_job_reconcile_by_token_reports_zero_match(ledger, make_intent,
     assert result.new_state is AttemptState.SUBMISSION_UNKNOWN
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "receipt fallback has no implementation in runledger yet; "
-        "documented in docs/planning/08-ssh-and-local-backend.md "
-        "(NOT_FOUND + exit receipt -> FINISHED_UNVERIFIED, no receipt -> LOST)"
-    ),
-)
 def test_receipt_fallback_marks_finished_unverified(tmp_path, fake_backend):
-    """NOT_FOUND + exit receipt → FINISHED_UNVERIFIED（尚未实现的特性）。
+    """NOT_FOUND + exit receipt → FINISHED_UNVERIFIED（不推断产物验收通过）。
 
     按 08 号设计文档 §4 在临时工作目录真实写入 ``.runledger/<attempt_id>/
-    receipt.exited.json``（路径相对 workdir），再从 ``get_attempt_history``
-    检查终态；strict xfail 保证特性落地后此用例转为失败以便更新契约。
+    receipt.exited.json``（路径相对 workdir），再从 ``get_attempt_history`` 检查终态。
     """
     # Windows 上的 POSIX 绝对路径写法（//?/C:/...）：Intent 按 POSIX 语义
     # 校验通过，pathlib 也能把它解析回同一个真实目录。

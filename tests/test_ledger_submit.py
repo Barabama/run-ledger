@@ -22,8 +22,10 @@ def test_register_intent_is_idempotent(ledger, make_intent):
     second = ledger.register_intent(intent)
     assert first == second == intent.intent_key()
 
-    ledger.get_or_create_attempt(first)
-    ledger.get_or_create_attempt(second)
+    with pytest.warns(DeprecationWarning, match="0.2.x"):
+        ledger.get_or_create_attempt(first)
+    with pytest.warns(DeprecationWarning, match="0.2.x"):
+        ledger.get_or_create_attempt(second)
     assert len(ledger.get_attempt_history(first)) == 1
 
 

@@ -32,10 +32,11 @@ def test_slurm_config_roundtrip():
     spec = ResourceSpec(
         cpu=4, memory_gb=16, gpu_count=2, time_limit_min=120, partition="partGPU"
     )
-    config = SlurmConfig.from_resource_spec(spec)
-    assert config == SlurmConfig(
-        cpu=4, memory=16 * 1024, gpu=2, time=120, partition="partGPU", nodelist=None
-    )
+    with pytest.warns(DeprecationWarning, match="0.2.x"):
+        config = SlurmConfig.from_resource_spec(spec)
+    with pytest.warns(DeprecationWarning, match="0.2.x"):
+        expected = SlurmConfig(cpu=4, memory=16 * 1024, gpu=2, time=120, partition="partGPU", nodelist=None)
+    assert config == expected
     restored = config.to_resource_spec()
     assert restored.cpu == spec.cpu
     assert restored.memory_gb == spec.memory_gb

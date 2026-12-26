@@ -13,6 +13,16 @@ from pathlib import Path
 
 import pytest
 
+
+@pytest.fixture(autouse=True)
+def _allow_deprecation_warnings():
+    """0.1.0 起旧 Python 入口会发 0.2.x 废弃警告；默认不因警告报错，由测试显式断言。"""
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("default", DeprecationWarning)
+        yield
+
 from runledger.backends.fake_slurm import FakeSlurmBackend
 from runledger.ledger import SlurmJobManagerLedger
 from runledger.models import Intent
