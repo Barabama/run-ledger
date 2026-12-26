@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import warnings
+from pathlib import Path
 
 import pytest
 
@@ -92,17 +93,25 @@ def test_slurm_config_and_config_helpers_warn_0_2_x():
 def test_package_version_matches_loaded_source_even_with_stale_metadata(monkeypatch):
     """外部契约：源码版本号以加载的包代码为准，不因环境内残留旧安装 metadata 而谎报旧版本。"""
     import importlib.metadata as md
+    import tomllib
     import runledger
 
     monkeypatch.setattr(md, "version", lambda name: "0.0.2" if name == "run-ledger" else "0")
     import runledger.service as svc_mod
     import runledger.cli as cli_mod
-    import runledger.mcp.server as mcp_mod
 
-    assert runledger.__version__ == "0.1.0"
-    assert svc_mod._package_version() == "0.1.0"
-    assert cli_mod._package_version() == "0.1.0"
-    assert mcp_mod._package_version() == "0.1.0" and mcp_mod.SERVER_VERSION == "0.1.0"
+    pyproject_version = tomllib.loads(
+        (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(encoding="utf-8")
+    )["project"]["version"]
+    assert runledger.__version__ == pyproject_version
+    assert svc_mod._package_version() == pyproject_version
+    assert cli_mod._package_version() == pyproject_version
+
+    import importlib.util
+    if importlib.util.find_spec("mcp") is not None:
+        import runledger.mcp.server as mcp_server_mod
+        assert mcp_server_mod._package_version() == pyproject_version
+        assert mcp_server_mod.SERVER_VERSION == pyproject_version
 
 
 def test_ledger_get_or_create_attempt_warns(ledger, intent):

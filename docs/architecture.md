@@ -54,16 +54,16 @@
 | 模块 | 职责 | 关键边界/接口 |
 |---|---|---|
 | `models.py` | `ResourceSpec`（含 `gpu_type`、`gres` 及 `extra_kwargs`）、`Intent`、`Artifact`、`Attempt`、`AttemptState`、`ArtifactValidationState`、`JobRecord`、`SubmissionResult`、`ReconciliationResult`、`SlurmConfig` | `Intent.__post_init__` 用 `posixpath.normpath` 规范化 POSIX `workdir` 并强制 `PurePosixPath.is_absolute()`；`intent_key()` 只哈希 `{command, workdir, input_manifest}`（canonical JSON 的 SHA-256 前 16 位），不含 `resources`、`expected_artifacts`；`job_id` 统一按字符串处理 |
-| `config.py` | `ClusterConfig`、`Config`、`init_config`、路径解析 | `VALID_MODES = ("ssh", "helper", "local")`（`auto` 未实现选路，已从合法值中移除，避免“配置能写、运行必挂”的假口子）；`DEFAULT_APPROVAL_TTL_SEC = 86400.0`；旧 `controlled=True` 字段兼容映射（若为 `True` 且 `mode="ssh"` 则把 `mode` 升级为 `helper`） |
-| `planning.py` | `SubmissionPlan` 不可变 dataclass；`from_script` / `from_intent` / `from_toml`；`target_key_for`；`_guarantees_for` | 编译阶段零网络、零账本写入、零 attempt 创建；预览即调用 `wrap_script`；校验 `workdir` 与 `--chdir` 一致、`allowed_workdir_root` 限制、脚本 `#SBATCH --partition/--account` 与 `resources` 一致性 |
+| `config.py` | `ClusterConfig`、`Config`、`init_config`、路径解析 | `VALID_MODES = ("ssh", "helper", "local")`（`auto` 未实现选路，已从合法值中移除，避免“配置能写、运行必挂”的假口子）；`DEFAULT_APPROVAL_TTL_SEC = 86400.0`；`identity_file` 统一做 `os.path.normpath(os.path.expanduser(...))`；旧 `controlled=True` 字段兼容映射（若为 `True` 且 `mode="ssh"` 则把 `mode` 升级为 `helper`） |
+| `planning.py` | `SubmissionPlan` 不可变 dataclass；`from_script` / `from_intent` / `from_toml`；`target_key_for`；`_merge_resources_into_script`；`_parse_mem_gb` | 编译阶段零网络、零账本写入、零 attempt 创建；预览即调用 `wrap_script`；校验 `workdir` 与 `--chdir` 一致、`allowed_workdir_root` 限制；显式传入的 `resources`（dict 只取显式键，`ResourceSpec` 取非默认值与已设可选字段）实际合并进最终 `#SBATCH` 指令（缺失补齐、冲突抛 `PlanError`、一致时脚本字节零差异）；`_parse_mem_gb` 按 Slurm 规范将无单位后缀 `--mem` 解释为 MB |
 | `receipts.py` | `split_script`、`parse_sbatch_directives`、`wrap_script`、`build_receipt_block`、`validate_receipt_payload` | 统一 CRLF/CR→LF 规范化；包装后的最终脚本在预览与提交间字节一致；回执经临时文件 + `mv -f` 原子落盘 |
 | `ledger.py` | `SlurmJobManagerLedger`（SQLite）、`approval_grants`、状态历史 | `claim_with_approval` 用 `BEGIN IMMEDIATE` 单事务完成审批校验/消费与 Intent 幂等认领；`update_observation` 防迟到覆盖与 job_id 冲突；`is_network_like`（`/nfs`、`/mnt`、`//`、UNC 路径或 `RUNLEDGER_SQLITE_OPTIONS` 含 `journal_mode=delete`）自动使用 `journal_mode=DELETE` 而非 WAL，缓解 NFS 上跨主机 WAL 共享内存索引风险 |
-| `service.py` | `RunService` 及 `RunServiceError`（`code` / `kind` / `details` / `exit_code()` / `to_dict()`） | `gateway_for` 按集群懒加载并缓存网关，`_build_gateway` 按 `mode` 映射 `ssh`→`SshDirectBackend`、`helper`→`SSHBackend`、`local`→`LocalBackend` |
-| `backends/ssh_direct.py` | `SshDirectBackend`（默认 `ssh` 模式网关） | 首次调用 `_ensure_agent()` 通过 SSH stdin 安装内容寻址 agent；后续 `_call_agent` 执行 `ssh <opts> <target> bash -lc 'python3 ~/.cache/runledger/rl_agent_<sha>.py'` 并经 stdin 传 JSON 请求；提交错误分类为 `REJECTED` / `SUBMISSION_UNKNOWN`；查询失败抛 `SSHBackendError` |
-| `backends/ssh.py` | `SSHBackend`（`helper` 模式客户端） | 与远端 `runledger.helper` 做 stdin/stdout JSON-RPC；`identity_file` 映射为 `ssh_key`；暴露 `submit`、`reconcile`、`get_attempt_state`、`scancel`、`sacct_available`、`_call_helper` 等 |
+| `service.py` | `RunService` 及 `RunServiceError`（`code` / `kind` / `details` / `exit_code()` / `to_dict()`） | `gateway_for` 按集群懒加载并缓存网关，`_build_gateway` 按 `mode` 映射 `ssh`→`SshDirectBackend`、`helper`→`SSHBackend`、`local`→`LocalBackend`；`status` 对已跟踪 attempt 除账本 `state` 外附带 `live_slurm`、实时 `live_slurm_state` 与账本 `slurm_state` |
+| `backends/ssh_direct.py` | `SshDirectBackend`（默认 `ssh` 模式网关） | 首次调用 `_ensure_agent()` 依次通过 SSH stdin 原子安装 `rl_agent_<sha16>.py` 与 `run_agent_<sha16>.sh`（解释器选择包装脚本）；后续 `_call_agent` 执行 `ssh <opts> <target> bash -l ~/.cache/runledger/run_agent_<sha16>.sh` 并经 stdin 传 JSON 请求；指定 `identity_file` 时附带 `-o IdentitiesOnly=yes -i <normpath>`；提交错误分类为 `REJECTED` / `SUBMISSION_UNKNOWN`；查询失败或远端包装脚本退出非 0（如无 Python≥3.6 退出 127）抛 `SSHBackendError`（提交路径归为 `SUBMISSION_UNKNOWN` 而非 `REJECTED`） |
+| `backends/ssh.py` | `SSHBackend`（`helper` 模式客户端） | 与远端 `runledger.helper` 做 stdin/stdout JSON-RPC；`identity_file` / `ssh_key`（含 `config` dict 中的对应键）映射为 `ssh_key` 并做 `normpath(expanduser(...))`，指定时附加 `-o IdentitiesOnly=yes -i <key>`；暴露 `submit`、`reconcile`、`get_attempt_state`、`scancel`、`sacct_available`、`_call_helper` 等 |
 | `backends/local.py` | `LocalBackend`（`local` 模式） | 在本机直接执行 `sbatch`/`squeue`/`scancel`，无 `shell=True`，拒绝选项注入式 job_id |
 | `backends/fake_slurm.py` | `FakeSlurmBackend` | 内存模拟调度器（`latency_sec`、确定性时钟、故障注入、`sbatch_calls` 计数），用于离线测试 |
-| `remote_agent.py` | 自包含远端一次性执行器 | 只用 Python 3.11+ 标准库与 POSIX `fcntl.flock`；处理 `ping` / `submit` / `reconcile` / `job_status` / `cancel` / `list` / `artifacts` 七种 action |
+| `remote_agent.py` | 自包含远端一次性执行器、内容寻址安装器与解释器包装脚本生成器 | **远端运行仅需 Python 3.6+ 标准库**（本机仓库源码自身仍需 Python 3.11+ 解析类型语法）；`_self_contained_source()` 用 AST 抽取顶层定义并剥离 `from __future__` 与函数注解；`_run_cmd` 使用 3.6 兼容的 `PIPE` + 字节解码；处理 `ping` / `submit` / `reconcile` / `job_status` / `cancel` / `list` / `artifacts` 七种 action；`remote_agent_installer()` / `remote_agent_wrapper_installer()` 分别生成 agent 与 `run_agent_<sha16>.sh` 安装脚本 |
 | `helper.py` | 远端常驻 helper（JSON 账本 + `<ledger>.lock`） | `_SQUEUE_FORMAT` 为 `"%i\|%T\|%P\|%j\|%u\|%k\|%V\|%S\|%e\|%r"`（含 partition/name/user，放在 comment `%k` 之前防竖线冲错位，解析端兼容旧列数）；`_persist_observation` 把 `squeue`/`reconcile`/`state` 唯一匹配结果写回 JSON 账本；`_sacct_available()` 实测 `sacct` 并识别 `"accounting storage is disabled"`；`receipt` action 只读校验回执、不改账本、不推断成功 |
 | `watcher.py` | `watch_jobs` / `WatchResult` / `WatchEvent` | 字符串 job_id 全程不转 int；优先每轮一次 `backend.squeue()` 批量查询；只在 `sacct_available` 为真时补查 `sacct_query`；超时不改写已知状态（`timed_out=True`）；队列消失且无 sacct 证据把已知 `QUEUED`/`RUNNING` 标为 `NEEDS_RECONCILE`（非终态，`all_done=False`） |
 | `cli/__init__.py` | `_CLIParser`、9 个真实子命令 | 支持全局/子命令前后 `--cluster`、`--json`；argparse 用法错误映射为退出码 4；`--force`/`--reason` 显式拒绝（退出码 4）；只保留 `submit`/`status`/`list`/`validate`/`cancel`/`reconcile`/`doctor`/`config`/`watch` |
@@ -78,7 +78,11 @@
 
 1. **原始脚本 `from_script(job_script, *, cluster, workdir, resources, ...)`**：
    - `cluster` 默认要求显式给出（`require_explicit_cluster=True`，`from_toml` 可通过规格中的 `cluster` 或 `default` 满足），避免误投默认集群；
-   - `resources` 未传时从脚本 `#SBATCH` 指令解析（`cpus-per-task`→`cpu`、`mem`→`memory_gb`（支持 K/M/G/T）、`time`→`time_limit_min`、`partition`、`account`、`qos`、`job-name`、`nodelist`、`gres`）；传入 `ResourceSpec` 或 dict 时若与脚本 `--partition`/`--account` 显式冲突则抛 `PlanError`；
+   - `resources` 未传时从脚本 `#SBATCH` 指令解析（`cpus-per-task`→`cpu`、`mem`→`memory_gb`、`time`→`time_limit_min`、`partition`、`account`、`qos`、`job-name`、`nodelist`、`gres`）；传入 `resources` 时由 `_merge_resources_into_script` **把显式资源写进最终脚本字节**，确保 `plan.resources` 与提交给 `sbatch` 的 `#SBATCH` 指令一致：
+     - `dict`/`Mapping` 只合并显式给出的键（不会以默认 `cpu=1` 覆盖脚本原有 `--cpus-per-task=8`），合并后 `resource_spec` 从最终脚本指令重新解析；
+     - `ResourceSpec` 合并非默认值（`cpu != 1`、`memory_gb != 2.0`、`time_limit_min != 60`、`partition != "partCPU"`、`gpu_count` 非零）与已设置可选字段（`nodelist`/`account`/`qos`/`job_name`/`gres`/`gpu_type`/`extra_kwargs`），默认值且脚本已声明时以脚本为准（避免默认 `partCPU` 误伤无默认分区集群）；
+     - 脚本未声明的选项追加对应 `#SBATCH --key=value`；与脚本已声明值冲突（`memory_gb` 与 `time_limit_min` 先归一化后比较）抛 `PlanError`，不静默改写；指令无变化时直接返回原始 `job_script` 字节；
+     - `_parse_mem_gb` 遵循 Slurm 单位规则：`--mem` **不带单位后缀时为 MB**（`factor = 1/1024`，如 `--mem=32768` = 32 GiB，与 `ResourceSpec.to_sbatch_flags()` 的 `--mem={GiB*1024}` 一致），`K`/`M`/`G`/`T` 分别为 `1/(1024*1024)` / `1/1024` / `1` / `1024`；
    - 未显式传非空 `command` 时，`identity_scope = "script"`，幂等范围按“最终提交脚本字节 SHA-256 + workdir”；显式传入非空 `command` 时 `identity_scope = "command"`，幂等范围按逻辑 `Intent(command, workdir, input_manifest)`。
 2. **`Intent + ResourceSpec`（`from_intent` 或 `RunService.preview_submit(intent=...)`）**：
    - 未提供现成脚本时，`_script_from_command` 生成带 `#!/bin/bash`、`#SBATCH` 指令、`set -euo pipefail`、`cd <workdir>`、`bash -lc <command>` 的脚本；
@@ -233,28 +237,36 @@
 - **`tracked_in_local_ledger` 与 `slurm_state`/`state` 正交**：布尔字段只表示“本机 SQLite 账本是否有此 attempt 记录”，不表示 Slurm 队列里有没有。
 - `list_jobs`（CLI `list` / MCP `rl_list`）：查询集群当前队列（直连模式远端 agent `list` action 默认按远端当前 `euid` 对应用户名过滤 `squeue --user`；`limit=0` 不截断原始行，服务层再按 `limit` 切片），逐项用 `ledger.find_attempt_by_job_id(str(job_id))` 查本机账本，设置 `tracked_in_local_ledger=True/False` 和关联的 `attempt_id`（未跟踪时为 `None`）。同时保留 `managed_by_runledger`（comment 是否形如 `rl:<uuid>`）字段——**`managed_by_runledger=False` 不等于不能出现在列表里**，裸 SSH 作业同样如实列出。队列查询失败抛 `kind="transport"`（CLI 退出码 2），绝不返回空列表伪装“队列空闲”。
 - `status(target)`：
-  - 命中本机账本 attempt → 返回 `tracked_in_local_ledger=True`、`resolution`（`attempt_id` / `job_id` / `token` / `intent_key`）、账本 `state`、`expected_artifacts`，并在有 `job_id` 时附带 `live_slurm`（实时队列/sacct 查询结果；若实时查询异常，放在 `live_slurm={"error": ..., "available": False}` 中而不影响账本记录本身的返回）；
+  - 命中本机账本 attempt → 返回 `tracked_in_local_ledger=True`、`resolution`（`attempt_id` / `job_id` / `token` / `intent_key`）、账本生命周期 `state`、账本 `slurm_state`、`expected_artifacts`，并在有 `job_id` 时附带 `live_slurm`（实时队列/sacct 查询结果；若实时查询异常，放在 `live_slurm={"error": ..., "available": False}` 中而不影响账本记录本身的返回）；当 `live_slurm` 成功且返回非空 `slurm_state` 时，额外在顶层给出 `live_slurm_state`（如 `CANCELLED`/`COMPLETING`）。这样取消后账本尚未被 `reconcile` 推进前，调用方不会只看到旧的 `state=queued` 而误判作业未被取消；推进账本生命周期状态仍以 `reconcile` 为标准动作；
   - 纯数字 `target` 未命中本机账本 → 视为 `job_id` 调 `_query_job_live`（直连模式远端 `_do_job_status` 先查 `squeue` 匹配该 `job_id`，找不到再查 `_sacct_job(job_id)`；若都不在，返回 `success=True, found=False, state=None, slurm_state="NOT_FOUND"` 及说明“作业不在实时队列中，且集群未提供可用 sacct 历史记账（不能推断成功/失败或未提交）”）。结果统一附加 `tracked_in_local_ledger=False`, `resolution="job_id"`。只有该查询本身失败时才抛 `query_failed`（退出码 2）。CLI `status` 对 `found=False` 且未跟踪返回退出码 1，绝不返回 `NOT_SUBMITTED` 作为状态字符串。
   - UUID 格式的 `target` 未命中本机账本 → 若集群 `mode == "helper"`，尝试查询远端 helper 账本 `get_attempt_state` 并返回 `resolution="remote_helper_attempt"`, `tracked_in_local_ledger=False`；其余返回 `found=False, state=None, tracked_in_local_ledger=False` 及提示消息。
 - `reconcile` 目标不在本机账本时：若是数字 `job_id`，走 `_query_job_live` 实时查询并返回 `tracked_in_local_ledger=False` 与 `note`；若 `mode == "helper"` 且为 UUID，可查远端 helper 记录并同样标 `tracked_in_local_ledger=False`；否则返回 `success=False, found=False, tracked_in_local_ledger=False` 的 JSON（不抛 `NOT_SUBMITTED`）。
 
 ## 7. 远端 agent 设计（`ssh` 直连模式）
 
-`mode = "ssh"` 的核心价值：**远端不需要 `pip install run-ledger`，也不常驻守护进程**，只借用远端标准的 `python3`（标准库）和 Slurm 客户端命令。
+`mode = "ssh"` 的核心价值：**远端不需要 `pip install run-ledger`，也不常驻守护进程**，只借用远端 **Python ≥ 3.6**（标准库即可）和 Slurm 客户端命令。
 
 ### 7.1 自包含源码与内容寻址安装
 
 - `_self_contained_source()` 读取 `runledger/remote_agent.py` 源文件，用 `ast` 只保留顶层的 import、函数定义、指定常量赋值和 `try`（`fcntl` 导入保护），丢弃自引用模板等辅助对象后 `ast.unparse`，并在末尾拼接一段主入口：
   `_req = json.loads(sys.stdin.read())` → `handle_request(_req)` → stdout 输出紧凑 JSON 一行。
-- `remote_agent_installer()` 计算该源码 UTF-8 字节的 SHA-256，取**前 16 位 hex**（`sha`）构造内容寻址文件名：`$HOME/.cache/runledger/rl_agent_<sha>.py`。
-  - 安装 shell 命令：`umask 077; set -eu; d="$HOME/.cache/runledger"; mkdir -p "$d"; f="$d/rl_agent_<sha>.py"; t="$d/.rl_agent_<sha>.$$.tmp"; trap 'rm -f "$t"' EXIT; cat > "$t"; chmod 700 "$t"; mv -f "$t" "$f"; trap - EXIT`。
-  - 源码经 SSH **stdin** 传给远端 `sh`（非命令行参数），先写同目录临时文件、`chmod 700`、再 `mv -f` **原子替换**；进程异常退出由 `trap` 清理临时文件，不会留下半写的 agent 脚本；不需要 sudo、不写系统目录。
-  - `SshDirectBackend` 每个实例用 `_agent_ready` 缓存安装状态，每个 backend 实例最多安装一次；不同版本源码因 sha 不同自动使用新文件名，互不覆盖正在运行的旧版本。
-- 执行命令（`exec_cmd`）：`bash -lc 'python3 ~/.cache/runledger/rl_agent_<sha>.py'`（外层由 `SshDirectBackend` 用参数列表 `subprocess.run` 调系统 `ssh`，不走本机 shell）。使用 `bash -lc`（login shell）是为了加载远端 `/etc/profile`、用户 `~/.bash_profile` 等环境，让模块化的 `sbatch`/`squeue` PATH 能找到 Slurm 命令。
+  - **老集群 Python 3.6 兼容策略**：仓库源码保留完整的现代 Python 类型注解（本机仍要求 Python ≥3.11），仅在生成远端执行副本时兼容降级：遇到 `from __future__ import annotations`（`ImportFrom.module == "__future__"`）直接跳过；对每个顶层 `FunctionDef` 深拷贝后清空 `returns`、`type_comment` 以及位置/关键字/`*args`/`**kwargs` 参数上的 `annotation`，避免 Python 3.6 解释器在函数定义时求值 `list[str]`、`X | Y` 等 3.9/3.10 类型语法。函数 docstring 里若出现文字 `"from __future__"` 只是普通字符串，不受影响（测试以 AST `ImportFrom` 节点检查为准）。
+- **远端 Python 3.6 标准库兼容**：远端 `_run_cmd` 不再使用 Python 3.7 才引入的 `subprocess.run(..., capture_output=True, text=True)`，改为 `stdout=subprocess.PIPE, stderr=subprocess.PIPE` 捕获字节后显式 `decode("utf-8", errors="replace")`，其余仅依赖标准库与 POSIX `fcntl.flock`，因此在 CentOS 7 默认 Python 3.6.8 上可直接运行。
+- 首次安装两份内容寻址缓存文件（`<sha>` 均为自包含 agent 源码 UTF-8 字节的 SHA-256 **前 16 位 hex**）到 `$HOME/.cache/runledger/`：
+  - `remote_agent_installer()` 返回 `(install_cmd, exec_cmd, sha)`，其中 `install_cmd` 安装 `rl_agent_<sha>.py`；`exec_cmd` 为极简命令 **`bash -l ~/.cache/runledger/run_agent_<sha>.sh`**。
+  - `remote_agent_wrapper_installer()` 返回 `(wrap_cmd, wrap_script)`，生成解释器选择包装脚本 `run_agent_<sha>.sh`。
+  - 两份安装 shell 命令结构一致：`umask 077; set -eu; d="$HOME/.cache/runledger"; mkdir -p "$d"; f=...; t="$d/.<name>.$$.tmp"; trap 'rm -f "$t"' EXIT; cat > "$t"; chmod 700 "$t"; mv -f "$t" "$f"; trap - EXIT`。内容均经 SSH **stdin** 传给远端 shell（非命令行参数），先写同目录临时文件、`chmod 700`、再 `mv -f` **原子替换**；进程异常退出由 `trap` 清理临时文件；不需要 sudo、不写系统目录。
+  - `SshDirectBackend._ensure_agent()` 每个实例用 `_agent_ready` 缓存安装状态，每个 backend 实例最多按顺序执行一次 agent 安装与包装脚本安装（第一步失败则不再执行第二步并抛 `SSHConnectionError`）；不同版本源码因 sha 不同自动使用新文件名，互不覆盖正在运行的旧版本。
+- **远端解释器选择包装脚本（`run_agent_<sha>.sh`）**：
+  - 脚本内容：加载 `/etc/profile`（`[ -f /etc/profile ] && . /etc/profile >/dev/null 2>&1 < /dev/null || true`），随后按 `python3`、`python3.13` → `python3.8`、`/usr/local/bin/python3`、`/usr/bin/python3` 顺序用 `command -v` 查找候选，并用 `"$cand" -c "import sys; sys.exit(0 if sys.version_info >= (3,6) else 1)"` 实测版本 ≥3.6；若都不可用且存在 `module` 命令，执行 `module -t avail python/3` 配合 `sort -V | tail -n 1` 选出最新 `python/3.x` 模块并 `module load`，再检查加载后的 `python3`；仍失败则向 stderr 输出 `no Python>=3.6 interpreter available on $(hostname)` 并 **`exit 127`**；成功则以 `exec "$PYBIN" "$AGENT"` 替换进程执行 agent。
+  - **stdin 隔离保护**：`/etc/profile`、解释器探测命令与 `module` 子命令全部显式重定向 `< /dev/null`。否则若远端 `/etc/profile` 或其调用的脚本里有 `read`（或某些交互式初始化片段读取标准输入），会提前吞掉通过 SSH stdin 发来的 JSON 请求前半段，导致 agent 收到残缺的 JSON 而解析失败。最终 `exec "$PYBIN" "$AGENT"` 保持原始终端 stdin 不变，完整交给 Python agent 读取。
+  - **为什么放在远端文件执行，而不是 `bash -lc '内嵌长命令'`**：一方面，多登录节点 HPC（如 scnet 同时存在默认 3.6.8、无 `/usr/bin/python3` 只有 `/usr/local/bin/python3`、以及 module `python/3.8.10` 的节点）需要“循环探测 + 版本判断 + module 回退”的多行 shell 逻辑，直接内嵌进 `ssh host "bash -lc '...'"` 的命令行会产生大量双引号、圆括号、竖线和重定向符；在 Windows 下经过 `cmd.exe` 或 `.cmd` 包装脚本（`%*` 展开）及 ssh 多层参数拼接时极易被转义破坏。另一方面，`bash -l <script_path>` 命令行只含一个普通路径参数（零双引号、零圆括号、零竖线、零重定向符），既由 login shell 加载 `/etc/profile` 获得 `module` 函数和 Slurm PATH，又保证跨平台传输零转义失真。脚本内部把解析到的解释器路径写进本地变量执行，彻底隔离外部引号差异。
+- SSH 连接与身份认证选项：
+  - 连接参数默认带 `-o BatchMode=yes`、`-o ConnectTimeout=<connect_timeout_sec>`（默认 10s）、`-o StrictHostKeyChecking=yes`（`strict_host_key=False` 时改为 `accept-new`），强制免交互、不偷偷接受陌生主机密钥；`RUNLEDGER_SSH_EXECUTABLE` 环境变量可覆盖 `ssh` 可执行文件路径。
+  - 指定 `identity_file` 时，ssh argv 固定附带 `-o IdentitiesOnly=yes -i <identity_file>`，路径在配置与后端初始化时已完成 `normpath(expanduser(...))`。
 - 协议传输：
   - 客户端 `_call_agent` 把请求 dict 序列化为 JSON 字符串通过 **stdin** 发送，避免把长脚本塞进 SSH 命令行参数（规避 Linux `ARG_MAX` / Windows 命令行长度限制和 shell 引号注入）；
   - 远端 agent 从 stdin 读取整段 JSON，执行 `handle_request`，向 stdout 输出一行 JSON 响应；远端 `bash -lc` 若打印 profile banner，客户端 `_call_agent` 从 stdout 末尾倒序寻找以 `{` 开头、`}` 结尾且能 `json.loads` 的行，因此兼容前导 banner；
-  - 连接参数默认带 `-o BatchMode=yes`、`-o ConnectTimeout=<connect_timeout_sec>`（默认 10s）、`-o StrictHostKeyChecking=yes`（`strict_host_key=False` 时改为 `accept-new`），强制免交互、不偷偷接受陌生主机密钥；`RUNLEDGER_SSH_EXECUTABLE` 环境变量可覆盖 `ssh` 可执行文件路径（测试用来注入模拟 SSH 脚本）。
 
 ### 7.2 远端 token 认领与 flock 防重
 
@@ -312,10 +324,21 @@ exit $_rl_rc
 3. **started / exited 双回执与防串号**：启动时先写 `receipt.started.json`（记录开始时间与 `SLURM_JOB_ID`），退出时写 `receipt.exited.json`（含整数 `exit_code` 与 `SLURM_JOB_ID`）。回执文件路径为 `<workdir>/.runledger/<RL_ATTEMPT_ID>/receipt.{started,exited}.json`；脚本内对 `RL_ATTEMPT_ID` 做了字符白名单过滤（只允许字母数字、`_`、`-`，否则记为 `unknown`，防止路径穿越），写入用 `.receipt.<kind>.$$.tmp` 临时文件后 `mv -f` 原子替换。
 4. **回执只是证据之一**：`receipt.exit_code == 0` 只把状态推进到 `FINISHED_UNVERIFIED`（“执行结束，待产物验收”），不会跳过 `validate` 直接把产物标为 `SUCCEEDED`；非零退出回执则明确证明执行失败（`FAILED`），阻止残留半成品文件被误判为成功。
 
+### 7.4 存储拓扑对回执/产物可见性的影响（节点本地盘 vs 共享文件系统）
+
+远端 agent 读取退出回执（`<workdir>/.runledger/<attempt_id>/receipt.*.json`）与产物（`artifacts` action 的 `workdir` glob）时，访问的是**执行该次 SSH 连接的登录节点本地视图**；而回执与产物是由 **Slurm 计算节点**上的作业 wrapper 写入的。这带来一个必须显式理解的存储拓扑约束：
+
+- **跨节点共享文件系统**（如 NFS / Lustre）：若 `workdir` 位于共享盘（例如 `429pro` 的 `/nfs_hdd`、`B5070` 的 `/nfs_ssd` 与 `/workspace`、`scnet` 的 `$HOME=/public/home/...`、`fznet` 的 `$HOME=/public1/home/...`），计算节点写入的回执和产物在登录节点立即可见，`reconcile` 和 `validate` 能正常读取。同理，`~/.cache/runledger/` 缓存在多登录节点共享 `$HOME`（scnet）下对后续轮询到的任意登录节点都有效；而在 `$HOME` 不共享的集群上，内容寻址安装会对每台登录节点各自幂等缓存一次（文件名相同则 `mv -f` 覆盖，内容一致无副作用）。
+- **登录节点/计算节点本地盘**：若 `workdir` 放在节点本地盘（如 `429pro` 的 `/home`、`B5070` 的 `/home`、或 `scnet` 的 `/tmp`——多登录节点间 `/tmp` 互不共享）：
+  - 提交预检（`workdir` 存在且可写）与 `sbatch` 在提交时所在的登录节点上检查通过，作业可以成功进入队列甚至 `COMPLETED`；
+  - 但计算节点写的 `.runledger/.../receipt.exited.json` 落在**计算节点自己的本地盘**上，提交登录节点上**看不到回执**；产物同样可能在登录节点侧不可见；
+  - 若作业离开 `squeue`（例如 `429pro`/`B5070` 的 `MinJobAge` 较短，队列记录很快被清理）且无 `sacct` accounting 或无可见退出回执，`reconcile` 按第 5.3 节规则将账本如实置为 `NEEDS_RECONCILE` 或保持 `SUBMISSION_UNKNOWN`（`needs_reconcile=True`），**绝不谎报成功，也绝不报成 `NOT_SUBMITTED` 诱导重投**；`status` 也仍会如实展示 `live_slurm_state` 与未决账本状态。
+  - **RunLedger 账本（本机 SQLite + 远端回执）不能替代共享文件系统**。使用上必须把业务 `workdir` 放在共享存储目录中；为防止误把作业提交到 `/home` 等本地盘，应在 profile 中配置 `allowed_workdir_root` 指向共享根目录（如 `429pro` 设 `allowed_workdir_root = "/nfs_hdd"`、`B5070` 设 `"/nfs_ssd"`），由 `planning._resolve_workdir` 在编译/预览阶段强制拒绝越界 `workdir`（抛 `PlanError` / CLI 退出码 4）。
+
 ## 8. 打包、版本与入口一致性
 
-- 包名 `run-ledger`、导入包 `runledger`，`pyproject.toml` 版本统一为 `0.1.0`，`requires-python = ">=3.11"`，`dependencies = []`，extras：`dev = ["pytest>=7.0", "pytest-cov>=4.0"]`，`mcp = ["mcp>=2.3,<3"]`。
-- 代码中版本号以 `runledger/__init__.py` 的 `__version__`（`"0.1.0"`，与 `pyproject.toml` 同步）为单一权威来源：`service._package_version()`、`cli._package_version()` 与 `mcp/server.py` 的 `SERVER_VERSION` 均引用它。这样即使机器上存在旧版本的包安装元数据残留，刚拉取或覆盖部署的新源码也不会在 `--version`/`doctor` 中谎报旧版本号。
+- 包名 `run-ledger`、导入包 `runledger`，`pyproject.toml` 当前版本为 `0.1.1`，`requires-python = ">=3.11"`，`dependencies = []`，extras：`dev = ["pytest>=7.0", "pytest-cov>=4.0"]`，`mcp = ["mcp>=2.3,<3"]`。
+- 代码中版本号以 `runledger/__init__.py` 的 `__version__`（当前 `"0.1.1"`，测试强制断言与 `pyproject.toml` 一致）为单一权威来源：`service._package_version()`、`cli._package_version()` 与 `mcp/server.py` 的 `SERVER_VERSION` 均引用它。这样即使机器上存在旧版本的包安装元数据残留，刚拉取或覆盖部署的新源码也不会在 `--version`/`doctor` 中谎报旧版本号。
 - console scripts：`runledger = "runledger.cli:main"`、`runledger-helper = "runledger.helper:main"`、`runledger-mcp = "runledger.mcp.server:main"`。`python -m runledger.mcp` 由 `runledger/mcp/__main__.py` 调 `main()`；`runledger` 包根目录**没有** `__main__.py`，因此不要写 `python -m runledger` 作为 CLI 启动方式。
 
 ## 9. 兼容与废弃政策（0.1.x vs 0.2.x）

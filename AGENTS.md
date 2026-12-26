@@ -4,7 +4,7 @@ RunLedger 是 Slurm 作业生命周期账本，不是工作流引擎。核心问
 
 ## 新会话先读
 
-1. [v0.1.0 整合整改与交接清单](docs/development/v0.1.0-consolidation.md) 是当前唯一执行进度、实测边界与残余风险清单；[v0.1.0 架构文档](docs/architecture.md) 与 [README](README.md) 描述当前生效的统一架构（`RunService` + `SubmissionPlan` + 可插拔网关）。
+1. [v0.1.0 整合整改与交接清单](docs/development/v0.1.0-consolidation.md) 与 [Canary 推广与配置发布记录](docs/development/canary-rollout.md)（记录四集群 `429pro`/`B5070`/`scnet`/`fznet` 实测结果、全局 `~/.runledger/credentials.toml` 与 Magpie 共享配置）共同描述当前交付状态与实测边界；[架构文档](docs/architecture.md) 与 [README](README.md) 描述当前生效的统一架构（`RunService` + `SubmissionPlan` + 可插拔网关）。
 2. [数据契约](docs/planning/05-core-data-model.md) 顶部「v0.1.0 实现与 v2 契约对照」说明 `intent_key`、审批凭据 `approval_grants` 与账本归属；`docs/planning/00`~`18` 是历史提案，不是授权。
 3. [v0.0.2 交接记录](docs/development/v0.0.2-todolist.md) 与 [v0.0.1 评审](docs/reviews/v0.0.1-code-review.md) 为固定历史记录，保持原样，执行进度只写当前清单。
 
